@@ -1,12 +1,3 @@
-// pyidecomp : extracteur d'exécutables PyInstaller + orchestrateur de
-// décompilation, 100 % local (aucun accès réseau).
-//
-// Étapes :
-//  1. localise le "cookie" PyInstaller (MEI...) dans l'exécutable
-//  2. lit la table des matières (CArchive) et extrait chaque entrée
-//  3. reconstruit les en-têtes .pyc manquants (scripts, modules)
-//  4. ouvre les archives PYZ (parseur marshal intégré) et extrait les modules
-//  5. (option) appelle un décompilateur local (pycdc, decompyle3, uncompyle6)
 package main
 
 import (
