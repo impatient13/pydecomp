@@ -1,0 +1,2566 @@
+package main
+
+// Décompilateur de bytecode Python 3.12 intégré (aucune dépendance externe).
+//
+// Principe : exécution symbolique de la pile (les expressions sont des chaînes
+// avec leur priorité) + reconstruction des structures de contrôle
+// (if/elif/else, while, for, try/except/finally, with, compréhensions…).
+// Les fonctions non reconnues sont remplacées par leur désassemblage commenté.
+
+import (
+	"fmt"
+	"math/big"
+	"sort"
+	"strings"
+)
+
+type failure struct{ msg string }
+
+func fail(msg string) { panic(&failure{msg}) }
+
+// ───────────── instructions ─────────────
+
+type Ins struct {
+	Off, Arg, Nxt, Tgt int
+	Op                 string
+}
+
+var jmpFwd = map[string]bool{"JUMP_FORWARD": true, "FOR_ITER": true, "SEND": true, "POP_JUMP_IF_FALSE": true, "POP_JUMP_IF_TRUE": true, "POP_JUMP_IF_NONE": true, "POP_JUMP_IF_NOT_NONE": true}
+var jmpBwd = map[string]bool{"JUMP_BACKWARD": true, "JUMP_BACKWARD_NO_INTERRUPT": true}
+var condJ = map[string]bool{"POP_JUMP_IF_FALSE": true, "POP_JUMP_IF_TRUE": true, "POP_JUMP_IF_NONE": true, "POP_JUMP_IF_NOT_NONE": true}
+var terms = map[string]bool{"RETURN_VALUE": true, "RETURN_CONST": true, "RAISE_VARARGS": true, "RERAISE": true, "JUMP_FORWARD": true, "JUMP_BACKWARD": true, "JUMP_BACKWARD_NO_INTERRUPT": true}
+var storesSimple = map[string]bool{"STORE_FAST": true, "STORE_NAME": true, "STORE_GLOBAL": true, "STORE_DEREF": true}
+var pureOps = map[string]bool{}
+
+func init() {
+	for _, n := range []string{"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_CONST", "LOAD_NAME", "LOAD_GLOBAL", "LOAD_DEREF", "LOAD_ATTR", "LOAD_SUPER_ATTR", "BINARY_OP", "BINARY_SUBSCR", "BINARY_SLICE", "COMPARE_OP", "IS_OP", "CONTAINS_OP", "UNARY_NOT", "UNARY_NEGATIVE", "UNARY_INVERT", "CALL", "KW_NAMES", "PUSH_NULL", "BUILD_LIST", "BUILD_TUPLE", "BUILD_SET", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "BUILD_STRING", "BUILD_SLICE", "FORMAT_VALUE", "COPY", "SWAP", "LIST_EXTEND", "LIST_APPEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE", "CALL_FUNCTION_EX", "CALL_INTRINSIC_1", "LOAD_CLASSDEREF", "LOAD_CLOSURE", "CHAIN_LINK"} {
+		pureOps[n] = true
+	}
+}
+
+func decodeIns(co *Code) []*Ins {
+	code := co.Code
+	n := len(code)
+	var ins []*Ins
+	ext := 0
+	start := -1
+	for i := 0; i+1 < n; i += 2 {
+		op := opNames312[code[i]]
+		arg := int(code[i+1])
+		if op == "EXTENDED_ARG" {
+			if start < 0 {
+				start = i
+			}
+			ext = (ext | arg) << 8
+			continue
+		}
+		arg |= ext
+		ext = 0
+		off := i
+		if start >= 0 {
+			off = start
+			start = -1
+		}
+		if op == "CACHE" {
+			continue
+		}
+		ins = append(ins, &Ins{Off: off, Op: op, Arg: arg, Tgt: -1})
+	}
+	for k, x := range ins {
+		if k+1 < len(ins) {
+			x.Nxt = ins[k+1].Off
+		} else {
+			x.Nxt = n
+		}
+		if jmpFwd[x.Op] {
+			x.Tgt = x.Nxt + 2*x.Arg
+		} else if jmpBwd[x.Op] {
+			x.Tgt = x.Nxt - 2*x.Arg
+		}
+	}
+	return ins
+}
+
+// normalizeChains simplifie les comparaisons chaînées (a < b <= c) : le
+// compilateur duplique du code « mort » que l'on supprime ici.
+func normalizeChains(ins []*Ins) []*Ins {
+	oi := map[int]int{}
+	for k, x := range ins {
+		oi[x.Off] = k
+	}
+	n := len(ins)
+	dead := map[int]bool{}
+	var out []*Ins
+	k := 0
+	for k < n {
+		x := ins[k]
+		if x.Op == "SWAP" && x.Arg == 2 && k+4 < n && ins[k+1].Op == "COPY" && ins[k+1].Arg == 2 && ins[k+2].Op == "COMPARE_OP" {
+			cmp := ins[k+2]
+			var l1, used int
+			if ins[k+3].Op == "POP_JUMP_IF_FALSE" {
+				l1, used = ins[k+3].Tgt, 4
+			} else if ins[k+3].Op == "COPY" && ins[k+3].Arg == 1 && ins[k+4].Op == "POP_JUMP_IF_FALSE" && k+5 < n && ins[k+5].Op == "POP_TOP" {
+				l1, used = ins[k+4].Tgt, 6
+			} else {
+				out = append(out, x)
+				k++
+				continue
+			}
+			link := &Ins{Off: x.Off, Op: "CHAIN_LINK", Arg: cmp.Arg, Nxt: ins[k+used-1].Nxt, Tgt: -1}
+			out = append(out, link)
+			if s, ok := oi[l1]; ok && !dead[s] {
+				e := s
+				for e < n && !terms[ins[e].Op] {
+					e++
+				}
+				for q := s; q <= e && q < n; q++ {
+					dead[q] = true
+				}
+			}
+			k += used
+			continue
+		}
+		out = append(out, x)
+		k++
+	}
+	deadOff := map[int]bool{}
+	for q := range dead {
+		deadOff[ins[q].Off] = true
+	}
+	var final []*Ins
+	for _, x := range out {
+		if !deadOff[x.Off] {
+			final = append(final, x)
+		}
+	}
+	var res []*Ins
+	for q, x := range final {
+		if x.Op == "JUMP_FORWARD" && q+1 < len(final) {
+			nxtOff := final[q+1].Off
+			if x.Tgt == nxtOff {
+				continue
+			}
+			if x.Tgt > nxtOff {
+				gap := false
+				for d := range deadOff {
+					if d >= x.Nxt && d < x.Tgt {
+						gap = true
+					}
+				}
+				between := false
+				for _, y := range final {
+					if y.Off >= x.Nxt && y.Off < x.Tgt {
+						between = true
+					}
+				}
+				if !between && gap {
+					continue
+				}
+			}
+		}
+		res = append(res, x)
+	}
+	return res
+}
+
+type excEntry struct {
+	Start, End, Target, Depth int
+	Lasti                     bool
+}
+
+func parseExcTable(tb []byte) []excEntry {
+	var res []excEntry
+	i := 0
+	varint := func() int {
+		if i >= len(tb) {
+			return 0
+		}
+		b := int(tb[i])
+		i++
+		v := b & 63
+		for b&64 != 0 && i < len(tb) {
+			b = int(tb[i])
+			i++
+			v = (v << 6) | (b & 63)
+		}
+		return v
+	}
+	for i < len(tb) {
+		start := varint()
+		ln := varint()
+		target := varint()
+		dl := varint()
+		res = append(res, excEntry{start * 2, (start + ln) * 2, target * 2, dl >> 1, dl&1 == 1})
+	}
+	return res
+}
+
+// ───────────── expressions ─────────────
+
+type E struct {
+	S      string
+	P      int
+	K      string
+	Items  []string
+	Code   *Code
+	Defs   *E
+	KwDefs *E
+	Ann    *E
+	Dup    *E
+	Chain  []string
+	Op     string
+	OpI    int
+	Left   *E
+	Right  *E
+	Coll   *Coll
+	Idx    int
+	Val    any
+	Fresh  bool
+	Pairs  [][2]string
+	// import
+	ImpMod     string
+	ImpHasFrom bool
+	ImpLevel   int
+	// classdef
+	ClsName  string
+	ClsBases []string
+	// iterval : cible capturée
+	Tgt    string
+	TgtSet bool
+}
+
+func newE(s string, p int, k string) *E { return &E{S: s, P: p, K: k} }
+
+func par(e *E, minp int) string {
+	if e.P < minp {
+		return "(" + e.S + ")"
+	}
+	return e.S
+}
+
+var binOps = map[int]string{0: "+", 1: "&", 2: "//", 3: "<<", 4: "@", 5: "*", 6: "%", 7: "|", 8: "**", 9: ">>", 10: "-", 11: "/", 12: "^"}
+var binPrec = map[string]int{"+": 10, "-": 10, "*": 11, "/": 11, "//": 11, "%": 11, "@": 11, "<<": 9, ">>": 9, "&": 8, "^": 7, "|": 6, "**": 13}
+var cmps = []string{"<", "<=", "==", "!=", ">", ">="}
+
+func constExpr(v any) *E {
+	if c, ok := v.(*Code); ok {
+		e := newE("<code>", 15, "code")
+		e.Code = c
+		return e
+	}
+	r := pyRepr(v)
+	p := 15
+	switch v.(type) {
+	case int64, float64, complex128, *big.Int:
+		if strings.HasPrefix(r, "-") {
+			p = 12
+		}
+	}
+	e := newE(r, p, "const")
+	e.Val = v
+	return e
+}
+
+func mkList(kind string, items []string) *E {
+	e := newE("", 15, kind)
+	e.Items = items
+	refresh(e)
+	return e
+}
+
+func refresh(e *E) {
+	switch e.K {
+	case "list":
+		e.S = "[" + strings.Join(e.Items, ", ") + "]"
+	case "tuple":
+		e.S = "(" + strings.Join(e.Items, ", ")
+		if len(e.Items) == 1 {
+			e.S += ","
+		}
+		e.S += ")"
+	case "set":
+		if len(e.Items) == 0 {
+			e.S = "set()"
+		} else {
+			e.S = "{" + strings.Join(e.Items, ", ") + "}"
+		}
+	case "dict":
+		e.S = "{" + strings.Join(e.Items, ", ") + "}"
+	}
+}
+
+func indentLines(lines []string, n int) []string {
+	pad := strings.Repeat("    ", n)
+	res := make([]string, len(lines))
+	for i, l := range lines {
+		res[i] = pad + l
+	}
+	return res
+}
+
+// ───────────── pile ─────────────
+
+type Stack struct{ a []*E }
+
+func (s *Stack) push(e *E) { s.a = append(s.a, e) }
+func (s *Stack) pop() *E {
+	if len(s.a) == 0 {
+		fail("pile vide")
+	}
+	e := s.a[len(s.a)-1]
+	s.a = s.a[:len(s.a)-1]
+	return e
+}
+func (s *Stack) n() int { return len(s.a) }
+func (s *Stack) at(k int) *E { // st[-k]
+	if k < 1 || k > len(s.a) {
+		fail("accès pile invalide")
+	}
+	return s.a[len(s.a)-k]
+}
+func (s *Stack) copyS() *Stack {
+	return &Stack{a: append([]*E(nil), s.a...)}
+}
+
+type Coll struct {
+	n       int
+	value   *E
+	star    int
+	targets []string
+	filled  int
+}
+
+type genClause struct {
+	target string
+	iter   *E
+	ifs    []string
+}
+
+type Comp struct {
+	gens    []*genClause
+	elt     *E
+	eltK    *E
+	eltV    *E
+	kind    string
+	builder *E
+}
+
+type loopCtx struct{ hdr, exit int }
+
+type whileInfo struct {
+	kind    string
+	h, b, m int
+}
+
+type stmt = []string
+
+// ───────────── décompilateur ─────────────
+
+type Dec struct {
+	co       *Code
+	mode     string
+	ins      []*Ins
+	oi       map[int]int
+	exc      []excEntry
+	lpn      []string
+	kwnames  []string
+	gl, nl   []string
+	endMain  int
+	doneHdr  map[int]bool
+	genexp   bool
+	copies   []*E
+	skipset  map[int]bool
+	consumed map[int]bool
+	used     map[int]bool
+	excStart map[int]excEntry
+	whiles   map[int]whileInfo
+}
+
+var decStats = struct{ ok, bad int }{}
+
+func newDec(co *Code, mode string) *Dec {
+	s := &Dec{co: co, mode: mode}
+	s.ins = normalizeChains(decodeIns(co))
+	s.oi = map[int]int{}
+	for k, x := range s.ins {
+		s.oi[x.Off] = k
+	}
+	s.oi[len(co.Code)] = len(s.ins)
+	s.exc = parseExcTable(co.ExcTable)
+	s.lpn = co.LocalsPlus
+	s.endMain = len(s.ins)
+	for _, e := range s.exc {
+		if t, ok := s.oi[e.Target]; ok && t < s.endMain {
+			s.endMain = t
+		}
+	}
+	s.doneHdr = map[int]bool{}
+	s.skipset = map[int]bool{}
+	s.consumed = map[int]bool{}
+	s.used = map[int]bool{}
+	s.excStart = map[int]excEntry{}
+	for _, e := range s.exc {
+		s.excStart[e.Start] = e
+	}
+	s.whiles = map[int]whileInfo{}
+	s.findWhiles()
+	return s
+}
+
+func (s *Dec) name(n int) string {
+	if n < 0 || n >= len(s.co.Names) {
+		fail("nom invalide")
+	}
+	return s.co.Names[n]
+}
+func (s *Dec) fast(n int) string {
+	if n < 0 || n >= len(s.lpn) {
+		fail("variable locale invalide")
+	}
+	return s.lpn[n]
+}
+func (s *Dec) tidx(n *Ins) int {
+	t, ok := s.oi[n.Tgt]
+	if !ok {
+		fail("cible de saut invalide")
+	}
+	return t
+}
+func (s *Dec) constAt(n int) any {
+	if n < 0 || n >= len(s.co.Consts) {
+		fail("constante invalide")
+	}
+	return s.co.Consts[n]
+}
+
+func sameIns(x, y *Ins) bool {
+	if x.Op != y.Op {
+		return false
+	}
+	if x.Arg != y.Arg && !condJ[x.Op] {
+		return false
+	}
+	return true
+}
+
+func (s *Dec) findWhiles() {
+	ins := s.ins
+	type reg struct{ fs, h, b, m int }
+	var regs []reg
+	for b := 0; b < len(ins); b++ {
+		x := ins[b]
+		if !jmpBwd[x.Op] || b >= s.endMain {
+			continue
+		}
+		h, ok := s.oi[x.Tgt]
+		if !ok || h >= len(ins) {
+			continue
+		}
+		if ins[h].Op == "FOR_ITER" {
+			continue
+		}
+		if b-1 > h && h >= 1 && condJ[ins[b-1].Op] && condJ[ins[h-1].Op] {
+			t1, ok1 := s.oi[ins[b-1].Tgt]
+			t2, ok2 := s.oi[ins[h-1].Tgt]
+			if !ok1 || !ok2 || t1 != b+1 || t2 < b+1 {
+				continue
+			}
+			m := 0
+			for {
+				p := h - 1 - m
+				q := b - 1 - m
+				if p < 0 || q <= h {
+					break
+				}
+				a1, a2 := ins[p], ins[q]
+				okop := pureOps[a1.Op] || condJ[a1.Op] || (storesSimple[a1.Op] && p > 0 && ins[p-1].Op == "COPY")
+				if !okop || !sameIns(a1, a2) {
+					break
+				}
+				m++
+			}
+			if m == 0 {
+				continue
+			}
+			regs = append(regs, reg{h - m, h, b, m})
+		}
+	}
+	taken := map[int]bool{}
+	for _, r := range regs {
+		s.whiles[r.fs] = whileInfo{"cond", r.h, r.b, r.m}
+		taken[r.fs] = true
+	}
+	for b := 0; b < len(ins); b++ {
+		x := ins[b]
+		if !jmpBwd[x.Op] || b >= s.endMain {
+			continue
+		}
+		h, ok := s.oi[x.Tgt]
+		if !ok || h >= len(ins) || ins[h].Op == "FOR_ITER" || taken[h] {
+			continue
+		}
+		belongs := false
+		for fs0, w := range s.whiles {
+			if w.kind == "cond" && (h == fs0 || h == w.h) {
+				belongs = true
+			}
+		}
+		if belongs {
+			continue
+		}
+		if w, ok := s.whiles[h]; ok {
+			if b > w.b {
+				s.whiles[h] = whileInfo{"true", h, b, 0}
+			}
+			continue
+		}
+		s.whiles[h] = whileInfo{"true", h, b, 0}
+	}
+}
+
+// ───────────── opérations d'expression ─────────────
+
+func unquoteName(s string) string {
+	if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func (s *Dec) subs(k *E) string {
+	if k.K == "tuple" && len(k.Items) > 0 {
+		r := strings.Join(k.Items, ", ")
+		if len(k.Items) == 1 {
+			r += ","
+		}
+		return r
+	}
+	return k.S
+}
+
+func (s *Dec) sliceS(b, e, c *E) string {
+	f := func(x *E) string {
+		if x == nil || x.S == "None" {
+			return ""
+		}
+		return x.S
+	}
+	r := f(b) + ":" + f(e)
+	if c != nil && c.S != "None" {
+		r += ":" + c.S
+	}
+	return r
+}
+
+func (s *Dec) fstring(parts []*E) *E {
+	var b strings.Builder
+	for _, p := range parts {
+		if str, ok := p.Val.(string); ok && p.K == "const" {
+			r := strings.NewReplacer("\\", "\\\\", "{", "{{", "}", "}}", "\n", "\\n", "\r", "\\r", "\t", "\\t", "'", "\\'")
+			b.WriteString(r.Replace(str))
+		} else if p.K == "fv" {
+			b.WriteString(s.fvS(p))
+		} else {
+			fail("partie de f-string")
+		}
+	}
+	return newE("f'"+b.String()+"'", 15, "fstr")
+}
+
+func (s *Dec) fvS(p *E) string {
+	x := p.Left.S
+	if strings.HasPrefix(x, "{") {
+		x = " " + x
+	}
+	r := "{" + x
+	switch p.OpI {
+	case 1:
+		r += "!s"
+	case 2:
+		r += "!r"
+	case 3:
+		r += "!a"
+	}
+	if p.Right != nil {
+		sp := p.Right
+		if str, ok := sp.Val.(string); ok && sp.K == "const" {
+			r += ":" + str
+		} else if sp.K == "fstr" {
+			r += ":" + sp.S[2:len(sp.S)-1]
+		} else {
+			fail("format spec")
+		}
+	}
+	return r + "}"
+}
+
+// tryStep exécute une étape en essayant ; renvoie false si impossible.
+func (s *Dec) tryStep(n *Ins, st *Stack) (ok bool) {
+	saved := s.kwnames
+	defer func() {
+		if r := recover(); r != nil {
+			s.kwnames = saved
+			ok = false
+		}
+	}()
+	return s.exprStep(n, st)
+}
+
+func (s *Dec) exprStep(n *Ins, st *Stack) bool {
+	op, a := n.Op, n.Arg
+	switch op {
+	case "NOP", "RESUME", "MAKE_CELL", "COPY_FREE_VARS":
+		return true
+	case "RETURN_GENERATOR":
+		st.push(newE("", 15, "marker"))
+		return true
+	case "LOAD_CONST":
+		st.push(constExpr(s.constAt(a)))
+		return true
+	case "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF", "LOAD_CLASSDEREF":
+		st.push(newE(s.fast(a), 15, "expr"))
+		return true
+	case "LOAD_FAST_AND_CLEAR":
+		st.push(newE(s.fast(a), 15, "saved"))
+		return true
+	case "LOAD_CLOSURE":
+		st.push(newE(s.fast(a), 15, "closure"))
+		return true
+	case "LOAD_NAME":
+		st.push(newE(s.name(a), 15, "expr"))
+		return true
+	case "LOAD_GLOBAL":
+		if a&1 != 0 {
+			st.push(newE("", 15, "null"))
+		}
+		st.push(newE(s.name(a>>1), 15, "expr"))
+		return true
+	case "PUSH_NULL":
+		st.push(newE("", 15, "null"))
+		return true
+	case "LOAD_BUILD_CLASS":
+		st.push(newE("__build_class__", 15, "buildclass"))
+		return true
+	case "LOAD_ASSERTION_ERROR":
+		st.push(newE("AssertionError", 15, "asserterr"))
+		return true
+	case "LOAD_ATTR":
+		o := st.pop()
+		nm := s.name(a >> 1)
+		if a&1 != 0 {
+			st.push(newE("", 15, "null"))
+		}
+		st.push(newE(par(o, 15)+"."+nm, 15, "expr"))
+		return true
+	case "LOAD_SUPER_ATTR":
+		sl := st.pop()
+		cl := st.pop()
+		st.pop()
+		nm := s.name(a >> 2)
+		if a&1 != 0 {
+			st.push(newE("", 15, "null"))
+		}
+		if a&2 != 0 {
+			st.push(newE("super("+cl.S+", "+sl.S+")."+nm, 15, "expr"))
+		} else {
+			st.push(newE("super()."+nm, 15, "expr"))
+		}
+		return true
+	case "BINARY_OP":
+		r := st.pop()
+		l := st.pop()
+		if a >= 13 {
+			o, ok := binOps[a-13]
+			if !ok {
+				fail("opérateur binaire inconnu")
+			}
+			e := newE("("+l.S+" "+o+"= "+r.S+")", 0, "inplace")
+			e.Left, e.Right, e.Op = l, r, o
+			st.push(e)
+			return true
+		}
+		o, ok := binOps[a]
+		if !ok {
+			fail("opérateur binaire inconnu")
+		}
+		p := binPrec[o]
+		var ls, rs string
+		if o == "**" {
+			ls, rs = par(l, p+1), par(r, p)
+		} else {
+			ls, rs = par(l, p), par(r, p+1)
+		}
+		st.push(newE(ls+" "+o+" "+rs, p, "expr"))
+		return true
+	case "UNARY_NEGATIVE", "UNARY_INVERT", "UNARY_NOT":
+		x := st.pop()
+		if op == "UNARY_NOT" {
+			e := newE("not "+par(x, 4), 4, "not")
+			e.Left = x
+			st.push(e)
+		} else if op == "UNARY_NEGATIVE" {
+			st.push(newE("-"+par(x, 12), 12, "expr"))
+		} else {
+			st.push(newE("~"+par(x, 12), 12, "expr"))
+		}
+		return true
+	case "CHAIN_LINK":
+		r := st.pop()
+		l := st.pop()
+		var parts []string
+		if l.K == "chain" {
+			parts = append(parts, l.Items...)
+		} else {
+			parts = append(parts, par(l, 6))
+		}
+		parts = append(parts, cmps[(a>>4)%len(cmps)], par(r, 6))
+		e := newE(strings.Join(parts, " "), 5, "chain")
+		e.Items = parts
+		st.push(e)
+		return true
+	case "COMPARE_OP":
+		r := st.pop()
+		l := st.pop()
+		c := cmps[(a>>4)%len(cmps)]
+		if l.K == "chain" {
+			parts := append(append([]string(nil), l.Items...), c, par(r, 6))
+			st.push(newE(strings.Join(parts, " "), 5, "expr"))
+			return true
+		}
+		st.push(newE(par(l, 6)+" "+c+" "+par(r, 6), 5, "expr"))
+		return true
+	case "IS_OP":
+		r := st.pop()
+		l := st.pop()
+		w := " is "
+		if a != 0 {
+			w = " is not "
+		}
+		st.push(newE(par(l, 6)+w+par(r, 6), 5, "expr"))
+		return true
+	case "CONTAINS_OP":
+		r := st.pop()
+		l := st.pop()
+		w := " in "
+		if a != 0 {
+			w = " not in "
+		}
+		st.push(newE(par(l, 6)+w+par(r, 6), 5, "expr"))
+		return true
+	case "BINARY_SUBSCR":
+		k := st.pop()
+		o := st.pop()
+		st.push(newE(par(o, 15)+"["+s.subs(k)+"]", 15, "expr"))
+		return true
+	case "BINARY_SLICE":
+		e := st.pop()
+		b := st.pop()
+		o := st.pop()
+		st.push(newE(par(o, 15)+"["+s.sliceS(b, e, nil)+"]", 15, "expr"))
+		return true
+	case "BUILD_SLICE":
+		var c *E
+		if a == 3 {
+			c = st.pop()
+		}
+		e := st.pop()
+		b := st.pop()
+		st.push(newE(s.sliceS(b, e, c), 15, "slice"))
+		return true
+	case "BUILD_LIST", "BUILD_TUPLE", "BUILD_SET":
+		items := make([]string, a)
+		for i := a - 1; i >= 0; i-- {
+			items[i] = st.pop().S
+		}
+		k := map[string]string{"BUILD_LIST": "list", "BUILD_TUPLE": "tuple", "BUILD_SET": "set"}[op]
+		x := mkList(k, items)
+		x.Fresh = a == 0
+		st.push(x)
+		return true
+	case "BUILD_MAP":
+		items := make([]string, a)
+		prs := make([][2]string, a)
+		for i := a - 1; i >= 0; i-- {
+			v := st.pop()
+			k := st.pop()
+			items[i] = k.S + ": " + v.S
+			prs[i] = [2]string{k.S, v.S}
+		}
+		x := mkList("dict", items)
+		x.Fresh = a == 0
+		x.Pairs = prs
+		st.push(x)
+		return true
+	case "BUILD_CONST_KEY_MAP":
+		kt := st.pop()
+		ks, ok := kt.Val.([]any)
+		if !ok || len(ks) != a {
+			fail("clés de dict")
+		}
+		vals := make([]string, a)
+		for i := a - 1; i >= 0; i-- {
+			vals[i] = st.pop().S
+		}
+		items := make([]string, a)
+		prs := make([][2]string, a)
+		for i := range ks {
+			items[i] = pyRepr(ks[i]) + ": " + vals[i]
+			prs[i] = [2]string{pyRepr(ks[i]), vals[i]}
+		}
+		x := mkList("dict", items)
+		x.Pairs = prs
+		st.push(x)
+		return true
+	case "LIST_EXTEND", "SET_UPDATE":
+		v := st.pop()
+		t := st.at(a)
+		t.Items = append(t.Items, "*"+par(v, 6))
+		refresh(t)
+		return true
+	case "DICT_UPDATE", "DICT_MERGE":
+		v := st.pop()
+		t := st.at(a)
+		t.Items = append(t.Items, "**"+par(v, 6))
+		refresh(t)
+		return true
+	case "LIST_APPEND", "SET_ADD", "MAP_ADD":
+		return false
+	case "CALL_INTRINSIC_1":
+		x := st.pop()
+		if a == 6 {
+			if x.K != "list" {
+				fail("list_to_tuple")
+			}
+			st.push(mkList("tuple", x.Items))
+			return true
+		}
+		if a == 5 {
+			st.push(newE("+"+par(x, 12), 12, "expr"))
+			return true
+		}
+		fail(fmt.Sprintf("intrinsèque %d", a))
+	case "FORMAT_VALUE":
+		var spec *E
+		if a&4 != 0 {
+			spec = st.pop()
+		}
+		v := st.pop()
+		e := newE("", 15, "fv")
+		e.Left, e.Right, e.OpI = v, spec, a&3
+		st.push(e)
+		return true
+	case "BUILD_STRING":
+		parts := make([]*E, a)
+		for i := a - 1; i >= 0; i-- {
+			parts[i] = st.pop()
+		}
+		st.push(s.fstring(parts))
+		return true
+	case "GET_ITER":
+		x := st.pop()
+		e := newE(x.S, x.P, "iter")
+		e.Left = x
+		st.push(e)
+		return true
+	case "KW_NAMES":
+		t, ok := s.constAt(a).([]any)
+		if !ok {
+			fail("kwnames")
+		}
+		s.kwnames = make([]string, len(t))
+		for i, x := range t {
+			s.kwnames[i] = asString(x)
+		}
+		return true
+	case "CALL":
+		return s.doCall(a, st)
+	case "CALL_FUNCTION_EX":
+		var kw *E
+		if a&1 != 0 {
+			kw = st.pop()
+		}
+		ar := st.pop()
+		f := st.pop()
+		if st.n() > 0 && st.at(1).K == "null" {
+			st.pop()
+		}
+		var args []string
+		if ar.K == "tuple" || ar.K == "list" {
+			args = append(args, ar.Items...)
+		} else if t, ok := ar.Val.([]any); ok && ar.K == "const" {
+			for _, x := range t {
+				args = append(args, pyRepr(x))
+			}
+		} else {
+			args = append(args, "*"+par(ar, 6))
+		}
+		if kw != nil {
+			if kw.K == "dict" {
+				args = append(args, kw.Items...)
+			} else {
+				args = append(args, "**"+par(kw, 6))
+			}
+		}
+		st.push(newE(par(f, 15)+"("+strings.Join(args, ", ")+")", 15, "expr"))
+		return true
+	case "MAKE_FUNCTION":
+		return s.makeFunction(a, st)
+	case "COPY":
+		k0 := s.oi[n.Off]
+		if a == 1 && k0+1 < len(s.ins) && storesSimple[s.ins[k0+1].Op] {
+			j := k0
+			for j+1 < len(s.ins) && s.ins[j].Op == "COPY" && s.ins[j].Arg == 1 && storesSimple[s.ins[j+1].Op] {
+				j += 2
+			}
+			if j < len(s.ins) && storesSimple[s.ins[j-1].Op] && j-k0 == 2 {
+				nxt := s.ins[j].Op
+				switch nxt {
+				case "STORE_FAST", "STORE_NAME", "STORE_GLOBAL", "STORE_DEREF", "STORE_ATTR", "STORE_SUBSCR", "STORE_SLICE", "UNPACK_SEQUENCE", "LOAD_FAST", "LOAD_NAME", "LOAD_GLOBAL", "LOAD_DEREF", "COPY":
+				default:
+					stn := s.ins[k0+1]
+					var nm string
+					if stn.Op == "STORE_NAME" || stn.Op == "STORE_GLOBAL" {
+						nm = s.name(stn.Arg)
+					} else {
+						nm = s.fast(stn.Arg)
+					}
+					if stn.Op == "STORE_GLOBAL" {
+						s.gl = append(s.gl, nm)
+					}
+					x := st.pop()
+					st.push(newE("("+nm+" := "+x.S+")", 15, "walrus"))
+					s.skipset[k0+1] = true
+					return true
+				}
+			}
+		}
+		x := st.at(a)
+		d := *x
+		d.Dup = x
+		d.Chain = nil
+		s.copies = append(s.copies, x)
+		st.push(&d)
+		return true
+	case "SWAP":
+		if a < 1 || a > st.n() {
+			fail("SWAP invalide")
+		}
+		l := len(st.a)
+		st.a[l-1], st.a[l-a] = st.a[l-a], st.a[l-1]
+		return true
+	case "IMPORT_NAME":
+		fl := st.pop()
+		lv := st.pop()
+		e := newE("", 15, "import")
+		e.ImpMod = s.name(a)
+		_, isNone := fl.Val.(pyNone)
+		e.ImpHasFrom = !isNone
+		if l, ok := lv.Val.(int64); ok {
+			e.ImpLevel = int(l)
+		}
+		st.push(e)
+		return true
+	case "IMPORT_FROM":
+		e := newE(s.name(a), 15, "importfrom")
+		e.Left = st.at(1)
+		st.push(e)
+		return true
+	case "YIELD_VALUE":
+		v := st.pop()
+		if v.S != "None" {
+			st.push(newE("(yield "+v.S+")", 15, "yield"))
+		} else {
+			st.push(newE("(yield)", 15, "yield"))
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Dec) doCall(a int, st *Stack) bool {
+	kwn := s.kwnames
+	s.kwnames = nil
+	nk := len(kwn)
+	args := make([]*E, a)
+	for i := a - 1; i >= 0; i-- {
+		args[i] = st.pop()
+	}
+	second := st.pop()
+	first := st.pop()
+	var f *E
+	if first.K == "null" {
+		f = second
+	} else {
+		f = first
+		args = append([]*E{second}, args...)
+	}
+	if nk > len(args) {
+		fail("kwnames incohérents")
+	}
+	pos := args[:len(args)-nk]
+	kws := args[len(args)-nk:]
+	if f.K == "buildclass" {
+		if len(pos) < 2 || pos[0].K != "func" {
+			fail("définition de classe")
+		}
+		e := newE("<class>", 15, "classdef")
+		e.Code = pos[0].Code
+		nm, _ := pos[1].Val.(string)
+		e.ClsName = nm
+		for _, x := range pos[2:] {
+			e.ClsBases = append(e.ClsBases, x.S)
+		}
+		for i := 0; i < nk; i++ {
+			e.ClsBases = append(e.ClsBases, kwn[i]+"="+kws[i].S)
+		}
+		st.push(e)
+		return true
+	}
+	if f.K == "func" && f.Code.Name == "<genexpr>" && len(pos) == 1 && nk == 0 {
+		st.push(s.genexpr(f.Code, pos[0]))
+		return true
+	}
+	if len(pos) == 1 && nk == 0 && (pos[0].K == "func" || pos[0].K == "deco" || pos[0].K == "classdef") {
+		d := newE("<deco>", 15, "deco")
+		d.Left, d.Right = pos[0], f
+		st.push(d)
+		return true
+	}
+	var al []string
+	for _, x := range pos {
+		al = append(al, x.S)
+	}
+	for i := 0; i < nk; i++ {
+		al = append(al, kwn[i]+"="+kws[i].S)
+	}
+	if len(al) == 1 && len(pos) == 1 && pos[0].K == "genexpr" {
+		st.push(newE(par(f, 15)+"("+pos[0].S[1:len(pos[0].S)-1]+")", 15, "expr"))
+		return true
+	}
+	st.push(newE(par(f, 15)+"("+strings.Join(al, ", ")+")", 15, "expr"))
+	return true
+}
+
+func (s *Dec) genexpr(code *Code, it *E) *E {
+	d := newDec(code, "func")
+	body := d.runGenexpr()
+	return newE(strings.Replace(body, "$ITER", it.S, 1), 15, "genexpr")
+}
+
+func (s *Dec) makeFunction(a int, st *Stack) bool {
+	code := st.pop()
+	if code.K != "code" {
+		fail("MAKE_FUNCTION sans code")
+	}
+	var ann, kwd, dfl *E
+	if a&8 != 0 {
+		st.pop()
+	}
+	if a&4 != 0 {
+		ann = st.pop()
+	}
+	if a&2 != 0 {
+		kwd = st.pop()
+	}
+	if a&1 != 0 {
+		dfl = st.pop()
+	}
+	e := newE("<func>", 15, "func")
+	e.Code = code.Code
+	e.Defs, e.KwDefs, e.Ann = dfl, kwd, ann
+	if code.Code.Name == "<lambda>" {
+		st.push(s.lambdaE(e))
+		return true
+	}
+	st.push(e)
+	return true
+}
+
+// ───────────── conditions, affectations, définitions ─────────────
+
+func (s *Dec) neg(e *E) *E {
+	if e.K == "not" {
+		return e.Left
+	}
+	if e.K == "or" || e.K == "and" {
+		k := "and"
+		if e.K == "and" {
+			k = "or"
+		}
+		return s.mkBool(k, s.neg(e.Left), s.neg(e.Right))
+	}
+	r := newE("not "+par(e, 4), 4, "not")
+	r.Left = e
+	return r
+}
+
+func (s *Dec) mkBool(kind string, a, b *E) *E {
+	var r *E
+	if kind == "and" {
+		r = newE(par(a, 3)+" and "+par(b, 3), 3, "and")
+	} else {
+		r = newE(par(a, 2)+" or "+par(b, 2), 2, "or")
+	}
+	r.Left, r.Right = a, b
+	return r
+}
+
+func (s *Dec) exprStepSafe(n *Ins, stl *Stack) bool {
+	switch n.Op {
+	case "LIST_APPEND", "SET_ADD", "MAP_ADD", "FOR_ITER", "SEND":
+		return false
+	}
+	if n.Op == "COPY" {
+		k := s.oi[n.Off]
+		if k+1 < len(s.ins) && condJ[s.ins[k+1].Op] {
+			return false
+		}
+	}
+	return s.tryStep(n, stl)
+}
+
+func (s *Dec) atomRun(j int, stl *Stack, end int) int {
+	for j < end && j < len(s.ins) {
+		n := s.ins[j]
+		if s.skipset[j] {
+			j++
+			continue
+		}
+		if condJ[n.Op] {
+			return j
+		}
+		if !s.exprStepSafe(n, stl) {
+			return -1
+		}
+		j++
+	}
+	return -1
+}
+
+// jumpExpr : (expression « saut pris », expression « on continue »).
+func (s *Dec) jumpExpr(v *E, op string) (*E, *E) {
+	switch op {
+	case "POP_JUMP_IF_FALSE":
+		return s.neg(v), v
+	case "POP_JUMP_IF_TRUE":
+		return v, s.neg(v)
+	}
+	isn := newE(par(v, 6)+" is None", 5, "cmp")
+	isnn := newE(par(v, 6)+" is not None", 5, "cmp")
+	if op == "POP_JUMP_IF_NONE" {
+		return isn, isnn
+	}
+	return isnn, isn
+}
+
+type firstAtom struct {
+	v *E
+	k int
+}
+
+type condAtom struct {
+	v    *E
+	op   string
+	t, k int
+}
+
+func (s *Dec) parseCond(i int, st *Stack, end int, first *firstAtom) (*E, int, int) {
+	var atoms []condAtom
+	var starts []int
+	j := i
+	stl := st.copyS()
+	base := st.n()
+	bestOK := false
+	bestCnt, bestHi, bestT := 0, 0, 0
+	for {
+		var v *E
+		var k int
+		var n *Ins
+		if first != nil {
+			v, k = first.v, first.k
+			first = nil
+			n = s.ins[k]
+			starts = append(starts, -1)
+		} else {
+			k = s.atomRun(j, stl, end)
+			if k < 0 {
+				break
+			}
+			n = s.ins[k]
+			if stl.n() < base+1 {
+				break
+			}
+			v = stl.pop()
+			if stl.n() != base {
+				break
+			}
+			starts = append(starts, j)
+		}
+		t := s.tidx(n)
+		atoms = append(atoms, condAtom{v, n.Op, t, k})
+		j = k + 1
+		hi, T := j, t
+		ok := true
+		for _, a := range atoms {
+			if !(a.t == T || a.t <= hi) {
+				ok = false
+			}
+		}
+		if ok && T >= hi {
+			bestOK, bestCnt, bestHi, bestT = true, len(atoms), hi, T
+		}
+	}
+	if !bestOK {
+		fail("condition")
+	}
+	atoms = atoms[:bestCnt]
+	starts = starts[:bestCnt]
+	hi, T := bestHi, bestT
+	pos2 := map[int]int{}
+	for m := 0; m < bestCnt; m++ {
+		pos2[starts[m]] = m
+	}
+	var build func(lo, up int) *E
+	build = func(lo, up int) *E {
+		if lo >= up {
+			return nil
+		}
+		a := atoms[lo]
+		jt, fc := s.jumpExpr(a.v, a.op)
+		if a.t == T {
+			r := build(lo+1, up)
+			if r == nil {
+				return fc
+			}
+			return s.mkBool("and", fc, r)
+		}
+		if a.t == hi {
+			r := build(lo+1, up)
+			if r == nil {
+				return jt
+			}
+			return s.mkBool("or", jt, r)
+		}
+		if m, ok := pos2[a.t]; ok && m < up {
+			b := atoms[lo+1:]
+			if m == lo+2 && len(b) > 0 && b[0].t == hi && (b[0].op == "POP_JUMP_IF_TRUE" || b[0].op == "POP_JUMP_IF_NOT_NONE") && (a.op == "POP_JUMP_IF_FALSE" || a.op == "POP_JUMP_IF_NONE") {
+				jt2, _ := s.jumpExpr(b[0].v, b[0].op)
+				left := s.mkBool("and", fc, jt2)
+				r := build(m, up)
+				if r == nil {
+					return left
+				}
+				return s.mkBool("or", left, r)
+			}
+			if a.op == "POP_JUMP_IF_TRUE" || a.op == "POP_JUMP_IF_NOT_NONE" {
+				x := build(lo+1, m)
+				left := jt
+				if x != nil {
+					left = s.mkBool("or", jt, x)
+				}
+				r := build(m, up)
+				if r == nil {
+					return left
+				}
+				return s.mkBool("and", left, r)
+			}
+		}
+		fail("forme de condition")
+		return nil
+	}
+	e := build(0, bestCnt)
+	if e == nil {
+		fail("condition vide")
+	}
+	return e, hi, T
+}
+
+func (s *Dec) assign(tgt string, v *E, out *[]stmt) {
+	if tgt == "__classcell__" {
+		return
+	}
+	if v.K == "slot" {
+		c := v.Coll
+		c.targets[v.Idx] = tgt
+		c.filled++
+		if c.filled == c.n {
+			parts := append([]string(nil), c.targets...)
+			if c.star >= 0 {
+				parts[c.star] = "*" + parts[c.star]
+			}
+			js := strings.Join(parts, ", ")
+			if len(parts) == 1 && c.star < 0 {
+				js += ","
+			}
+			if c.value.K == "slot" {
+				js = "(" + js + ")"
+			}
+			s.assign(js, c.value, out)
+		}
+		return
+	}
+	if v.K == "iterval" {
+		v.Tgt, v.TgtSet = tgt, true
+		return
+	}
+	if v.K == "saved" {
+		return
+	}
+	if v.Dup != nil {
+		v.Dup.Chain = append(v.Dup.Chain, tgt)
+		return
+	}
+	if v.K == "import" {
+		if v.ImpHasFrom {
+			fail("import-from store")
+		}
+		first := strings.Split(v.ImpMod, ".")[0]
+		if tgt != first {
+			fail("import as")
+		}
+		*out = append(*out, stmt{"import " + v.ImpMod})
+		return
+	}
+	if v.K == "importfrom" {
+		node := v
+		for node.Left != nil && node.Left.K == "importfrom" {
+			node = node.Left
+		}
+		imp := node.Left
+		if imp == nil || imp.K != "import" {
+			fail("importfrom")
+		}
+		if !imp.ImpHasFrom {
+			*out = append(*out, stmt{"import " + imp.ImpMod + " as " + tgt})
+			return
+		}
+		m := strings.Repeat(".", imp.ImpLevel) + imp.ImpMod
+		line := "from " + m + " import " + v.S
+		if tgt != v.S {
+			line += " as " + tgt
+		}
+		*out = append(*out, stmt{line})
+		return
+	}
+	targets := append(append([]string(nil), v.Chain...), tgt)
+	v.Chain = nil
+	if v.K == "inplace" && len(targets) == 1 && v.Left.S == tgt {
+		*out = append(*out, stmt{tgt + " " + v.Op + "= " + v.Right.S})
+		return
+	}
+	if v.K == "inplace" {
+		fail("inplace")
+	}
+	if v.K == "func" || v.K == "deco" || v.K == "classdef" {
+		s.emitDef(targets[0], v, out)
+		return
+	}
+	val := v.S
+	if v.K == "yield" {
+		val = v.S[1 : len(v.S)-1]
+	}
+	*out = append(*out, stmt{strings.Join(targets, " = ") + " = " + val})
+}
+
+func (s *Dec) emitDef(name string, v *E, out *[]stmt) {
+	var decos []string
+	x := v
+	for x.K == "deco" {
+		decos = append(decos, "@"+x.Right.S)
+		x = x.Left
+	}
+	var lines []string
+	switch x.K {
+	case "func":
+		if x.Code.Name != name {
+			fail("nom de fonction")
+		}
+		lines = s.defLines(name, x)
+	case "classdef":
+		if x.ClsName != name {
+			fail("nom de classe")
+		}
+		lines = s.classLines(name, x)
+	default:
+		fail("décorateur")
+	}
+	*out = append(*out, append(decos, lines...))
+}
+
+func (s *Dec) sig(f *E) (string, string) {
+	co := f.Code
+	a, po, ko := co.ArgCount, co.PosOnly, co.KwOnly
+	names := co.LocalsPlus
+	need := a + ko
+	if co.Flags&4 != 0 {
+		need++
+	}
+	if co.Flags&8 != 0 {
+		need++
+	}
+	if len(names) < need {
+		fail("arguments incohérents")
+	}
+	pos := names[:a]
+	kwo := names[a : a+ko]
+	idx := a + ko
+	va, vk := "", ""
+	hasVa, hasVk := false, false
+	if co.Flags&4 != 0 {
+		va, hasVa = names[idx], true
+		idx++
+	}
+	if co.Flags&8 != 0 {
+		vk, hasVk = names[idx], true
+	}
+	var defs []string
+	if f.Defs != nil {
+		if t, ok := f.Defs.Val.([]any); ok && f.Defs.K == "const" {
+			for _, x := range t {
+				defs = append(defs, pyRepr(x))
+			}
+		} else {
+			defs = f.Defs.Items
+		}
+	}
+	kwd := map[string]string{}
+	if f.KwDefs != nil {
+		if f.KwDefs.K != "dict" {
+			fail("kwdefaults")
+		}
+		for _, pr := range f.KwDefs.Pairs {
+			kwd[pr[0]] = pr[1]
+		}
+	}
+	ann := map[string]string{}
+	if f.Ann != nil {
+		var it []string
+		if f.Ann.K == "tuple" {
+			it = f.Ann.Items
+		} else if t, ok := f.Ann.Val.([]any); ok && f.Ann.K == "const" {
+			for _, x := range t {
+				it = append(it, pyRepr(x))
+			}
+		} else {
+			fail("annotations")
+		}
+		for q := 0; q+1 < len(it); q += 2 {
+			ann[unquoteName(it[q])] = it[q+1]
+		}
+	}
+	an := func(nm string) string {
+		if v, ok := ann[nm]; ok {
+			return ": " + v
+		}
+		return ""
+	}
+	eq := func(nm string) string {
+		if _, ok := ann[nm]; ok {
+			return " = "
+		}
+		return "="
+	}
+	var parts []string
+	nd := len(defs)
+	for q, nm := range pos {
+		t := nm + an(nm)
+		if q >= a-nd && q-(a-nd) < nd {
+			t += eq(nm) + defs[q-(a-nd)]
+		}
+		parts = append(parts, t)
+		if po > 0 && q == po-1 {
+			parts = append(parts, "/")
+		}
+	}
+	if hasVa {
+		parts = append(parts, "*"+va+an(va))
+	} else if len(kwo) > 0 {
+		parts = append(parts, "*")
+	}
+	for _, nm := range kwo {
+		t := nm + an(nm)
+		if v, ok := kwd[pyRepr(nm)]; ok {
+			t += eq(nm) + v
+		}
+		parts = append(parts, t)
+	}
+	if hasVk {
+		parts = append(parts, "**"+vk+an(vk))
+	}
+	ret := ""
+	if v, ok := ann["return"]; ok {
+		ret = " -> " + v
+	}
+	return strings.Join(parts, ", "), ret
+}
+
+func (s *Dec) defLines(name string, f *E) []string {
+	sg, ret := s.sig(f)
+	d := newDec(f.Code, "func")
+	body := d.runSafe()
+	kw := "def"
+	if f.Code.Flags&0x80 != 0 || f.Code.Flags&0x200 != 0 {
+		kw = "async def"
+	}
+	return append([]string{kw + " " + name + "(" + sg + ")" + ret + ":"}, indentLines(body, 1)...)
+}
+
+func (s *Dec) classLines(name string, c *E) []string {
+	d := newDec(c.Code, "class")
+	body := d.runSafe()
+	head := "class " + name
+	if len(c.ClsBases) > 0 {
+		head += "(" + strings.Join(c.ClsBases, ", ") + ")"
+	}
+	return append([]string{head + ":"}, indentLines(body, 1)...)
+}
+
+func (s *Dec) lambdaE(f *E) *E {
+	sg, _ := s.sig(f)
+	d := newDec(f.Code, "func")
+	body := d.runLambda()
+	h := "lambda"
+	if sg != "" {
+		h += " " + sg
+	}
+	return newE(h+": "+body, 1, "lambda")
+}
+
+// ───────────── points d'entrée ─────────────
+
+func (s *Dec) runSafe() (res []string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := ""
+			if f, ok := r.(*failure); ok {
+				msg = f.msg
+			} else {
+				msg = fmt.Sprint("erreur interne : ", r)
+			}
+			decStats.bad++
+			res = fallbackLines(s.co, msg)
+		}
+	}()
+	r := s.run()
+	for _, x := range s.copies {
+		if len(x.Chain) > 0 {
+			fail("affectation walrus")
+		}
+	}
+	decStats.ok++
+	return r
+}
+
+func (s *Dec) run() []string {
+	st := &Stack{}
+	out := s.block(0, s.endMain, st, nil, nil)
+	for _, e := range s.exc {
+		if h, ok := s.oi[e.Target]; ok && h < len(s.ins) && s.ins[h].Op == "PUSH_EXC_INFO" && !s.used[h] {
+			fail("gestionnaire d'exception non consommé")
+		}
+	}
+	return s.finish(out)
+}
+
+func (s *Dec) finish(out []stmt) []string {
+	if len(out) > 0 && len(out[len(out)-1]) == 1 && out[len(out)-1][0] == "return" {
+		out = out[:len(out)-1]
+	}
+	stmts := out
+	var pre []stmt
+	co := s.co
+	if s.mode == "func" {
+		if len(s.gl) > 0 {
+			pre = append(pre, stmt{"global " + joinUniqueSorted(s.gl)})
+		}
+		if len(s.nl) > 0 {
+			pre = append(pre, stmt{"nonlocal " + joinUniqueSorted(s.nl)})
+		}
+		if len(co.Consts) > 0 {
+			if d, ok := co.Consts[0].(string); ok {
+				pre = append(pre, stmt{pyRepr(d)})
+			}
+		}
+	}
+	if s.mode == "class" {
+		for len(stmts) > 0 && (stmts[0][0] == "__module__ = __name__" || strings.HasPrefix(stmts[0][0], "__qualname__ = ")) {
+			stmts = stmts[1:]
+		}
+	}
+	if (s.mode == "class" || s.mode == "module") && len(stmts) > 0 && strings.HasPrefix(stmts[0][0], "__doc__ = ") {
+		first := stmt{stmts[0][0][len("__doc__ = "):]}
+		stmts = append([]stmt{first}, stmts[1:]...)
+	}
+	stmts = append(pre, stmts...)
+	if len(stmts) == 0 {
+		stmts = []stmt{{"pass"}}
+	}
+	stmts = mergeFrom(stmts)
+	var lines []string
+	for _, x := range stmts {
+		lines = append(lines, x...)
+	}
+	return lines
+}
+
+func joinUniqueSorted(l []string) string {
+	seen := map[string]bool{}
+	var u []string
+	for _, x := range l {
+		if !seen[x] {
+			seen[x] = true
+			u = append(u, x)
+		}
+	}
+	sort.Strings(u)
+	return strings.Join(u, ", ")
+}
+
+func mergeFrom(stmts []stmt) []stmt {
+	var res []stmt
+	for _, x := range stmts {
+		if len(res) > 0 && len(x) == 1 && len(res[len(res)-1]) == 1 {
+			p := res[len(res)-1][0]
+			if strings.HasPrefix(x[0], "from ") && strings.HasPrefix(p, "from ") && !strings.Contains(x[0], "*") && !strings.Contains(p, "*") {
+				a := strings.SplitN(p, " import ", 2)
+				b := strings.SplitN(x[0], " import ", 2)
+				if len(a) == 2 && len(b) == 2 && a[0] == b[0] {
+					res[len(res)-1] = stmt{a[0] + " import " + a[1] + ", " + b[1]}
+					continue
+				}
+			}
+		}
+		res = append(res, x)
+	}
+	return res
+}
+
+func (s *Dec) runLambda() string {
+	st := &Stack{}
+	out := s.block(0, s.endMain, st, nil, nil)
+	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "return ") {
+		return out[0][0][7:]
+	}
+	fail("corps de lambda")
+	return ""
+}
+
+func (s *Dec) runGenexpr() string {
+	st := &Stack{}
+	s.genexp = true
+	out := s.block(0, s.endMain, st, nil, nil)
+	if len(out) == 2 && len(out[1]) == 1 && out[1][0] == "return" {
+		out = out[:1]
+	}
+	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "$GEN ") {
+		return out[0][0][5:]
+	}
+	fail("corps de génératrice")
+	return ""
+}
+
+func describeArg(co *Code, x *Ins) string {
+	nameAt := func(i int) string {
+		if i >= 0 && i < len(co.Names) {
+			return co.Names[i]
+		}
+		return ""
+	}
+	fastAt := func(i int) string {
+		if i >= 0 && i < len(co.LocalsPlus) {
+			return co.LocalsPlus[i]
+		}
+		return ""
+	}
+	switch x.Op {
+	case "LOAD_CONST", "RETURN_CONST", "KW_NAMES":
+		if x.Arg < len(co.Consts) {
+			return pyRepr(co.Consts[x.Arg])
+		}
+	case "LOAD_GLOBAL":
+		return nameAt(x.Arg >> 1)
+	case "LOAD_ATTR":
+		return nameAt(x.Arg >> 1)
+	case "LOAD_NAME", "STORE_NAME", "STORE_ATTR", "STORE_GLOBAL", "IMPORT_NAME", "IMPORT_FROM", "DELETE_NAME", "DELETE_ATTR", "DELETE_GLOBAL":
+		return nameAt(x.Arg)
+	case "LOAD_FAST", "STORE_FAST", "LOAD_DEREF", "STORE_DEREF", "DELETE_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_AND_CLEAR", "LOAD_CLOSURE", "MAKE_CELL":
+		return fastAt(x.Arg)
+	}
+	if x.Tgt >= 0 {
+		return fmt.Sprintf("-> %d", x.Tgt)
+	}
+	return ""
+}
+
+func fallbackLines(co *Code, why string) []string {
+	lines := []string{"# <décompilation impossible : " + why + ">", "# désassemblage de " + co.Name + " :"}
+	for _, x := range decodeIns(co) {
+		lines = append(lines, strings.TrimRight(fmt.Sprintf("#   %5d %-24s %d %s", x.Off, x.Op, x.Arg, describeArg(co, x)), " "))
+	}
+	lines = append(lines, "pass")
+	return lines
+}
+
+// ───────────── parcours des blocs ─────────────
+
+func (s *Dec) bodyLines(ob []stmt) []string {
+	var l []string
+	for _, x := range ob {
+		l = append(l, x...)
+	}
+	if len(l) == 0 {
+		l = []string{"pass"}
+	}
+	return indentLines(l, 1)
+}
+
+func withLoop(loops []loopCtx, l loopCtx) []loopCtx {
+	return append(append([]loopCtx(nil), loops...), l)
+}
+
+func excStack(n int) *Stack {
+	st := &Stack{}
+	for i := 0; i < n; i++ {
+		st.push(newE("", 15, "excinfo"))
+	}
+	return st
+}
+
+func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
+	var out []stmt
+	ins := s.ins
+	co := s.co
+	for i < end {
+		n := ins[i]
+		op, a := n.Op, n.Arg
+		if s.skipset[i] {
+			i++
+			continue
+		}
+		if ent, ok := s.excStart[n.Off]; ok && !s.consumed[n.Off] {
+			kind := s.handlerKind(ent)
+			if kind == "except" || kind == "finally" {
+				i = s.tryStmt(i, end, st, loops, comp, &out, ent, kind)
+				continue
+			}
+		}
+		if op == "POP_EXCEPT" {
+			if st.n() > 0 && st.at(1).K == "excinfo" {
+				st.pop()
+			}
+			i++
+			continue
+		}
+		if op == "BEFORE_WITH" {
+			i = s.withStmt(i, end, st, loops, comp, &out)
+			continue
+		}
+		if op == "LOAD_CONST" && st.n() > 0 && st.at(1).K == "exitfn" && i+4 < len(ins) && ins[i+1].Op == "LOAD_CONST" && ins[i+2].Op == "LOAD_CONST" && ins[i+3].Op == "CALL" && ins[i+3].Arg == 2 && ins[i+4].Op == "POP_TOP" {
+			st.pop()
+			i += 5
+			continue
+		}
+		if _, ok := s.whiles[i]; ok && !s.doneHdr[i] {
+			i = s.whileLoop(i, end, st, loops, comp, &out)
+			continue
+		}
+		if condJ[op] {
+			i = s.condStmt(i, end, st, loops, comp, &out)
+			continue
+		}
+		if op == "FOR_ITER" {
+			i = s.forLoop(i, end, st, loops, comp, &out)
+			continue
+		}
+		switch op {
+		case "JUMP_FORWARD":
+			t := s.tidx(n)
+			if len(loops) > 0 && t == loops[len(loops)-1].exit {
+				out = append(out, stmt{"break"})
+				i++
+				continue
+			}
+			if t == end {
+				i++
+				continue
+			}
+			fail("saut en avant")
+		case "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT":
+			if len(loops) > 0 && n.Tgt == ins[loops[len(loops)-1].hdr].Off {
+				out = append(out, stmt{"continue"})
+				i++
+				continue
+			}
+			fail("saut en arrière")
+		case "COPY":
+			if a == 1 && i+2 < len(ins) && (ins[i+1].Op == "POP_JUMP_IF_FALSE" || ins[i+1].Op == "POP_JUMP_IF_TRUE") && ins[i+2].Op == "POP_TOP" {
+				T := s.tidx(ins[i+1])
+				left := st.pop()
+				stb := st.copyS()
+				ob := s.block(i+3, T, stb, loops, comp)
+				if len(ob) > 0 || stb.n() != st.n()+1 {
+					fail("opérateur booléen")
+				}
+				kind := "or"
+				if ins[i+1].Op == "POP_JUMP_IF_FALSE" {
+					kind = "and"
+				}
+				st.push(s.mkBool(kind, left, stb.at(1)))
+				i = T
+				continue
+			}
+		case "RETURN_VALUE":
+			v := st.pop()
+			if v.K != "closure" {
+				if v.S == "None" {
+					out = append(out, stmt{"return"})
+				} else {
+					out = append(out, stmt{"return " + v.S})
+				}
+			}
+			i++
+			continue
+		case "RETURN_CONST":
+			v := constExpr(s.constAt(a))
+			if v.S == "None" {
+				out = append(out, stmt{"return"})
+			} else {
+				out = append(out, stmt{"return " + v.S})
+			}
+			i++
+			continue
+		case "RAISE_VARARGS":
+			switch a {
+			case 0:
+				out = append(out, stmt{"raise"})
+			case 1:
+				out = append(out, stmt{"raise " + st.pop().S})
+			default:
+				c := st.pop()
+				x := st.pop()
+				out = append(out, stmt{"raise " + x.S + " from " + c.S})
+			}
+			i++
+			continue
+		case "POP_TOP":
+			x := st.pop()
+			switch x.K {
+			case "marker", "saved", "import", "importfrom", "iter", "null", "closure", "slot", "iterval", "excinfo", "exitfn":
+			case "yield":
+				out = append(out, stmt{x.S[1 : len(x.S)-1]})
+			default:
+				if x.Dup == nil {
+					out = append(out, stmt{x.S})
+				}
+			}
+			i++
+			continue
+		case "STORE_FAST", "STORE_NAME", "STORE_GLOBAL", "STORE_DEREF":
+			var nm string
+			switch op {
+			case "STORE_NAME":
+				nm = s.name(a)
+			case "STORE_GLOBAL":
+				nm = s.name(a)
+				s.gl = append(s.gl, nm)
+			default:
+				nm = s.fast(a)
+				if op == "STORE_DEREF" && a < len(co.LocalsKinds) && co.LocalsKinds[a]&0x80 != 0 {
+					s.nl = append(s.nl, nm)
+				}
+			}
+			v := st.pop()
+			s.assign(nm, v, &out)
+			i++
+			continue
+		case "STORE_ATTR":
+			o := st.pop()
+			v := st.pop()
+			s.assign(par(o, 15)+"."+s.name(a), v, &out)
+			i++
+			continue
+		case "STORE_SUBSCR":
+			k := st.pop()
+			o := st.pop()
+			v := st.pop()
+			s.assign(par(o, 15)+"["+s.subs(k)+"]", v, &out)
+			i++
+			continue
+		case "STORE_SLICE":
+			e := st.pop()
+			b := st.pop()
+			o := st.pop()
+			v := st.pop()
+			s.assign(par(o, 15)+"["+s.sliceS(b, e, nil)+"]", v, &out)
+			i++
+			continue
+		case "DELETE_FAST", "DELETE_NAME", "DELETE_GLOBAL", "DELETE_DEREF":
+			var nm string
+			if op == "DELETE_NAME" || op == "DELETE_GLOBAL" {
+				nm = s.name(a)
+			} else {
+				nm = s.fast(a)
+			}
+			if op == "DELETE_GLOBAL" {
+				s.gl = append(s.gl, nm)
+			}
+			out = append(out, stmt{"del " + nm})
+			i++
+			continue
+		case "DELETE_ATTR":
+			o := st.pop()
+			out = append(out, stmt{"del " + par(o, 15) + "." + s.name(a)})
+			i++
+			continue
+		case "DELETE_SUBSCR":
+			k := st.pop()
+			o := st.pop()
+			out = append(out, stmt{"del " + par(o, 15) + "[" + s.subs(k) + "]"})
+			i++
+			continue
+		case "UNPACK_SEQUENCE", "UNPACK_EX":
+			v := st.pop()
+			cnt, star := a, -1
+			if op == "UNPACK_EX" {
+				cnt = (a & 255) + (a >> 8) + 1
+				star = a & 255
+			}
+			coll := &Coll{n: cnt, value: v, star: star, targets: make([]string, cnt)}
+			for q := cnt - 1; q >= 0; q-- {
+				sl := newE("", 15, "slot")
+				sl.Coll, sl.Idx = coll, q
+				st.push(sl)
+			}
+			i++
+			continue
+		case "CALL_INTRINSIC_1":
+			if a == 2 {
+				v := st.pop()
+				if v.K != "import" {
+					fail("import *")
+				}
+				out = append(out, stmt{"from " + strings.Repeat(".", v.ImpLevel) + v.ImpMod + " import *"})
+				st.push(newE("", 15, "marker"))
+				i++
+				continue
+			}
+		case "LIST_APPEND", "SET_ADD":
+			item := st.pop()
+			t := st.at(a)
+			if comp != nil && t == comp.builder {
+				comp.elt = item
+			} else {
+				t.Items = append(t.Items, item.S)
+				refresh(t)
+			}
+			i++
+			continue
+		case "MAP_ADD":
+			v := st.pop()
+			k := st.pop()
+			t := st.at(a)
+			if comp != nil && t == comp.builder {
+				comp.eltK, comp.eltV = k, v
+			} else {
+				t.Items = append(t.Items, k.S+": "+v.S)
+				refresh(t)
+			}
+			i++
+			continue
+		case "YIELD_VALUE":
+			if comp != nil && comp.kind == "gen" {
+				comp.elt = st.pop()
+				st.push(newE("", 15, "marker"))
+				i++
+				continue
+			}
+		case "END_FOR":
+			fail("END_FOR isolé")
+		}
+		if !s.exprStep(n, st) {
+			fail("opération non supportée " + op)
+		}
+		i++
+	}
+	return out
+}
+
+func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[]stmt) int {
+	s.doneHdr[i] = true
+	w := s.whiles[i]
+	if w.b >= end {
+		fail("while hors région")
+	}
+	stb := st.copyS()
+	var ob []stmt
+	var head string
+	exit := w.b + 1
+	if w.kind == "cond" {
+		e, hi, T := s.parseCond(i, st, end, nil)
+		if hi != w.h || T < w.b+1 {
+			fail("forme de while")
+		}
+		ob = s.block(hi, w.b-w.m, stb, withLoop(loops, loopCtx{i, exit}), comp)
+		head = "while " + e.S + ":"
+	} else {
+		ob = s.block(i, w.b, stb, withLoop(loops, loopCtx{i, exit}), comp)
+		head = "while True:"
+	}
+	if stb.n() != st.n() {
+		fail("pile du while")
+	}
+	*out = append(*out, append([]string{head}, s.bodyLines(ob)...))
+	return exit
+}
+
+func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[]stmt) int {
+	ins := s.ins
+	v := st.pop()
+	e, hi, T := s.parseCond(i, st, end, &firstAtom{v, i})
+	if T > end {
+		fail("cible de condition hors région")
+	}
+	if hi < T && ins[hi].Op == "LOAD_ASSERTION_ERROR" && ins[T-1].Op == "RAISE_VARARGS" && ins[T-1].Arg == 1 {
+		stb := st.copyS()
+		ob := s.block(hi, T, stb, loops, comp)
+		if len(ob) == 1 && len(ob[0]) == 1 && strings.HasPrefix(ob[0][0], "raise AssertionError") {
+			rest := ob[0][0][len("raise AssertionError"):]
+			msg := ""
+			if len(rest) >= 2 {
+				msg = ", " + rest[1:len(rest)-1]
+			}
+			*out = append(*out, stmt{"assert " + s.neg(e).S + msg})
+			return T
+		}
+	}
+	if comp != nil && T == hi+1 && hi < len(ins) && jmpBwd[ins[hi].Op] && len(loops) > 0 && ins[hi].Tgt == ins[loops[len(loops)-1].hdr].Off {
+		g := comp.gens[len(comp.gens)-1]
+		g.ifs = append(g.ifs, par(s.neg(e), 2))
+		return T
+	}
+	elseEnd := -1
+	bodyEnd := T
+	last := ins[T-1]
+	if T-1 >= hi && last.Op == "JUMP_FORWARD" {
+		t2 := s.tidx(last)
+		if t2 > T && !(len(loops) > 0 && t2 == loops[len(loops)-1].exit) {
+			elseEnd, bodyEnd = t2, T-1
+		}
+	}
+	base := st.n()
+	stb := st.copyS()
+	ob := s.block(hi, bodyEnd, stb, loops, comp)
+	if elseEnd >= 0 {
+		if elseEnd > end {
+			fail("else hors région")
+		}
+		ste := st.copyS()
+		oe := s.block(T, elseEnd, ste, loops, comp)
+		if len(ob) == 0 && len(oe) == 0 && stb.n() == base+1 && ste.n() == base+1 {
+			st.push(newE(par(stb.at(1), 2)+" if "+par(e, 2)+" else "+par(ste.at(1), 1), 1, "ternary"))
+			return elseEnd
+		}
+		if stb.n() != base || ste.n() != base {
+			fail("pile if/else")
+		}
+		lines := append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...)
+		if len(oe) == 1 && strings.HasPrefix(oe[0][0], "if ") {
+			lines = append(lines, "el"+oe[0][0])
+			lines = append(lines, oe[0][1:]...)
+		} else {
+			lines = append(lines, "else:")
+			lines = append(lines, s.bodyLines(oe)...)
+		}
+		*out = append(*out, lines)
+		return elseEnd
+	}
+	if stb.n() != base {
+		fail("pile du if")
+	}
+	*out = append(*out, append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...))
+	return T
+}
+
+func (s *Dec) forLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[]stmt) int {
+	ins := s.ins
+	n := ins[i]
+	X := s.tidx(n)
+	if X >= len(ins) || ins[X].Op != "END_FOR" {
+		fail("fin de for")
+	}
+	b := X
+	if jmpBwd[ins[X-1].Op] && ins[X-1].Tgt == n.Off {
+		b = X - 1
+	}
+	exit := X + 1
+	it := st.at(1)
+	iv := newE("", 15, "iterval")
+	nl := withLoop(loops, loopCtx{i, exit})
+	src := it
+	if it.K == "iter" {
+		src = it.Left
+	}
+	dropIter := func() {
+		if st.n() > 0 && st.at(1) == it {
+			st.pop()
+		}
+	}
+	if s.genexp && comp == nil && it.S == ".0" {
+		c := &Comp{kind: "gen"}
+		c.gens = append(c.gens, &genClause{iter: newE("$ITER", 15, "expr")})
+		st.push(iv)
+		s.block(i+1, b, st, nl, c)
+		c.gens[0].target = iv.Tgt
+		dropIter()
+		*out = append(*out, stmt{"$GEN " + s.compExpr(c)})
+		return exit
+	}
+	if st.n() >= 2 && (st.at(2).K == "list" || st.at(2).K == "set" || st.at(2).K == "dict") && st.at(2).Fresh {
+		c := &Comp{kind: st.at(2).K, builder: st.at(2)}
+		c.gens = append(c.gens, &genClause{iter: src})
+		st.push(iv)
+		s.block(i+1, b, st, nl, c)
+		c.gens[0].target = iv.Tgt
+		dropIter()
+		st.pop()
+		st.push(newE(s.compExpr(c), 15, "comp"))
+		return exit
+	}
+	if comp != nil && st.n() >= 2 && st.at(2).K == "iter" {
+		comp.gens = append(comp.gens, &genClause{iter: src})
+		idx := len(comp.gens) - 1
+		st.push(iv)
+		s.block(i+1, b, st, nl, comp)
+		comp.gens[idx].target = iv.Tgt
+		dropIter()
+		return exit
+	}
+	st.push(iv)
+	ob := s.block(i+1, b, st, nl, comp)
+	dropIter()
+	if !iv.TgtSet {
+		fail("cible du for")
+	}
+	*out = append(*out, append([]string{"for " + iv.Tgt + " in " + src.S + ":"}, s.bodyLines(ob)...))
+	return exit
+}
+
+func (s *Dec) compExpr(c *Comp) string {
+	gens := ""
+	for _, g := range c.gens {
+		gens += " for " + g.target + " in " + par(g.iter, 2)
+		for _, f := range g.ifs {
+			gens += " if " + f
+		}
+	}
+	switch c.kind {
+	case "dict":
+		if c.eltK == nil || c.eltV == nil {
+			fail("élément de compréhension")
+		}
+		return "{" + c.eltK.S + ": " + c.eltV.S + gens + "}"
+	}
+	if c.elt == nil {
+		fail("élément de compréhension")
+	}
+	switch c.kind {
+	case "list":
+		return "[" + c.elt.S + gens + "]"
+	case "set":
+		return "{" + c.elt.S + gens + "}"
+	}
+	return "(" + c.elt.S + gens + ")"
+}
+
+// ───────────── try / except / finally / with ─────────────
+
+func (s *Dec) regionEnts(target, start, end int) []excEntry {
+	lim := len(s.co.Code)
+	if end < len(s.ins) {
+		lim = s.ins[end].Off
+	}
+	var res []excEntry
+	for _, e := range s.exc {
+		if e.Target == target && e.Start >= start && e.Start < lim {
+			res = append(res, e)
+		}
+	}
+	return res
+}
+
+func (s *Dec) handlerKind(ent excEntry) string {
+	ins := s.ins
+	H, ok := s.oi[ent.Target]
+	if !ok || H+1 >= len(ins) || ins[H].Op != "PUSH_EXC_INFO" {
+		return ""
+	}
+	switch ins[H+1].Op {
+	case "WITH_EXCEPT_START":
+		return "with"
+	case "POP_TOP":
+		return "except"
+	}
+	stl := excStack(2)
+	j := H + 1
+	for j < len(ins) && s.exprStepSafe(ins[j], stl) {
+		j++
+	}
+	if j < len(ins) && ins[j].Op == "CHECK_EXC_MATCH" {
+		return "except"
+	}
+	return "finally"
+}
+
+func (s *Dec) seqMatch(a, b []*Ins) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for q := range a {
+		if a[q].Op != b[q].Op {
+			return false
+		}
+		if jmpFwd[a[q].Op] || jmpBwd[a[q].Op] {
+			continue
+		}
+		if a[q].Arg != b[q].Arg {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Dec) findSeq(rem []*Ins, start int) int {
+	L := len(rem)
+	if L == 0 {
+		return start
+	}
+	for k := start; k+L <= s.endMain; k++ {
+		if s.seqMatch(s.ins[k:k+L], rem) {
+			return k
+		}
+	}
+	return -1
+}
+
+func (s *Dec) handlerEnd(H int) int {
+	best := -1
+	hoff := s.ins[H].Off
+	for _, e := range s.exc {
+		if e.Start >= hoff {
+			t, ok := s.oi[e.Target]
+			if ok && t > H && t+1 < len(s.ins) && s.ins[t].Op == "COPY" && s.ins[t+1].Op == "POP_EXCEPT" {
+				if best < 0 || t < best {
+					best = t
+				}
+			}
+		}
+	}
+	return best
+}
+
+func (s *Dec) finallyBody(h int, loops []loopCtx, comp *Comp) ([]*Ins, []stmt) {
+	ins := s.ins
+	r := h + 1
+	for r < len(ins) && !(ins[r].Op == "RERAISE" && ins[r].Arg == 0) {
+		r++
+	}
+	if r >= len(ins) {
+		fail("finally sans RERAISE")
+	}
+	fin := ins[h+1 : r]
+	of := s.block(h+1, r, excStack(2), loops, comp)
+	return fin, of
+}
+
+type exClause struct {
+	typ, name string
+	hasTyp    bool
+	body      []stmt
+}
+
+func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[]stmt, ent excEntry, kind string) int {
+	ins := s.ins
+	s.consumed[ent.Start] = true
+	H := s.oi[ent.Target]
+	s.used[H] = true
+	maxEnd := 0
+	for _, e := range s.regionEnts(ent.Target, ent.Start, end) {
+		if e.End > maxEnd {
+			maxEnd = e.End
+		}
+	}
+	eIdx, ok := s.oi[maxEnd]
+	if !ok {
+		fail("fin de try introuvable")
+	}
+	if eIdx > end {
+		fail("try hors région")
+	}
+	stb0 := st.copyS()
+	bodyOb := s.block(i, eIdx, stb0, loops, comp)
+	if stb0.n() > st.n() && eIdx < len(ins) && ins[eIdx].Op == "RETURN_VALUE" {
+		bodyOb = append(bodyOb, s.block(eIdx, eIdx+1, stb0, loops, comp)...)
+		eIdx++
+	}
+	if kind == "finally" {
+		fin, of := s.finallyBody(H, loops, comp)
+		if len(fin) > 0 {
+			if q := s.findSeq(fin, i); q != -1 && q+len(fin) <= eIdx {
+				fail("finally dupliqué dans le corps")
+			}
+		}
+		k := eIdx
+		if eIdx+len(fin) <= len(ins) && s.seqMatch(ins[eIdx:eIdx+len(fin)], fin) {
+			k = eIdx + len(fin)
+		}
+		lines := append([]string{"try:"}, s.bodyLines(bodyOb)...)
+		lines = append(lines, "finally:")
+		lines = append(lines, s.bodyLines(of)...)
+		*out = append(*out, lines)
+		return k
+	}
+
+	C := s.handlerEnd(H)
+	if C < 0 {
+		fail("try sans bloc de nettoyage")
+	}
+	var clauses []exClause
+	j := H + 1
+	kAfter := -1
+	for {
+		if j >= len(ins) {
+			fail("gestionnaire tronqué")
+		}
+		op := ins[j].Op
+		if op == "RERAISE" {
+			break
+		}
+		var typ, name string
+		var c0, rend, nxt int
+		hasTyp := true
+		if op == "POP_TOP" {
+			hasTyp = false
+			c0, rend = j+1, C
+		} else {
+			stl := excStack(2)
+			for ins[j].Op != "CHECK_EXC_MATCH" {
+				if !s.exprStep(ins[j], stl) {
+					fail("type d'exception")
+				}
+				j++
+			}
+			typ = stl.pop().S
+			if ins[j+1].Op != "POP_JUMP_IF_FALSE" {
+				fail("forme de except")
+			}
+			nxt = s.tidx(ins[j+1])
+			nm := ins[j+2]
+			switch {
+			case nm.Op == "POP_TOP":
+			case nm.Op == "STORE_NAME" || nm.Op == "STORE_GLOBAL":
+				name = s.name(nm.Arg)
+			case storesSimple[nm.Op]:
+				name = s.fast(nm.Arg)
+			default:
+				fail("cible de except")
+			}
+			c0, rend = j+3, nxt
+		}
+		rend2 := rend
+		if name != "" {
+			if !(rend-4 >= c0 && ins[rend-1].Op == "RERAISE" && ins[rend-4].Op == "LOAD_CONST" && ins[rend-3].Op == "STORE_FAST") {
+				fail("nettoyage du nom d'exception")
+			}
+			rend2 = rend - 4
+		}
+		pe := -1
+		for q := rend2 - 1; q >= c0; q-- {
+			if ins[q].Op == "POP_EXCEPT" {
+				pe = q
+				break
+			}
+		}
+		sth := excStack(1)
+		var ob []stmt
+		if pe < 0 {
+			ob = s.block(c0, rend2, sth, loops, comp)
+		} else {
+			ob = s.block(c0, pe, sth, loops, comp)
+			if sth.n() > 0 && sth.at(1).K == "excinfo" {
+				sth.pop()
+			}
+			rs := pe + 1
+			if name != "" {
+				if !(rs+2 < len(ins) && ins[rs].Op == "LOAD_CONST" && ins[rs+1].Op == "STORE_FAST" && ins[rs+2].Op == "DELETE_FAST") {
+					fail("sortie du except nommé")
+				}
+				rs += 3
+			}
+			if rs > rend2 {
+				fail("except tronqué")
+			}
+			rem := ins[rs:rend2]
+			term := false
+			if len(rem) == 0 {
+				term = true
+			} else if len(rem) == 1 && (jmpFwd[rem[0].Op] || jmpBwd[rem[0].Op]) && rem[0].Op != "FOR_ITER" {
+				ka := s.tidx(rem[0])
+				isLoop := len(loops) > 0 && (rem[0].Tgt == ins[loops[len(loops)-1].hdr].Off || ka == loops[len(loops)-1].exit)
+				if isLoop {
+					if eIdx < len(ins) && ins[eIdx].Op == rem[0].Op && ins[eIdx].Tgt == rem[0].Tgt {
+						term = true
+					}
+				} else {
+					term = true
+					if kAfter < 0 {
+						kAfter = ka
+					}
+				}
+			} else if ka := s.findSeq(rem, eIdx); ka != -1 {
+				term = true
+				if kAfter < 0 {
+					kAfter = ka
+				}
+			}
+			if !term {
+				ob = append(ob, s.block(rs, rend2, sth, loops, comp)...)
+			}
+		}
+		clauses = append(clauses, exClause{typ, name, hasTyp, ob})
+		if op == "POP_TOP" {
+			break
+		}
+		j = nxt
+	}
+	if kAfter < 0 {
+		kAfter = eIdx
+	}
+	lines := append([]string{"try:"}, s.bodyLines(bodyOb)...)
+	for _, cl := range clauses {
+		h := "except"
+		if cl.hasTyp {
+			h += " " + cl.typ
+		}
+		if cl.name != "" {
+			h += " as " + cl.name
+		}
+		lines = append(lines, h+":")
+		lines = append(lines, s.bodyLines(cl.body)...)
+	}
+	k := eIdx
+	if kAfter > eIdx {
+		oe := s.block(eIdx, kAfter, st.copyS(), loops, comp)
+		if len(oe) > 0 {
+			lines = append(lines, "else:")
+			lines = append(lines, s.bodyLines(oe)...)
+		}
+		k = kAfter
+	}
+	for _, e2 := range s.exc {
+		if e2.Start >= ins[H].Off && e2.Start < ins[C].Off {
+			h2, ok := s.oi[e2.Target]
+			if ok && h2 != C && ins[h2].Op == "PUSH_EXC_INFO" && s.handlerKind(e2) == "finally" {
+				s.used[h2] = true
+				fin, of := s.finallyBody(h2, loops, comp)
+				if k+len(fin) <= len(ins) && s.seqMatch(ins[k:k+len(fin)], fin) {
+					k += len(fin)
+				}
+				wrapped := append([]string{"try:"}, indentLines(lines, 1)...)
+				wrapped = append(wrapped, "finally:")
+				lines = append(wrapped, s.bodyLines(of)...)
+				break
+			}
+		}
+	}
+	*out = append(*out, lines)
+	return k
+}
+
+func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[]stmt) int {
+	ins := s.ins
+	ctx := st.pop()
+	if i+1 >= len(ins) {
+		fail("with tronqué")
+	}
+	ent, ok := s.excStart[ins[i+1].Off]
+	if !ok || s.handlerKind(ent) != "with" {
+		fail("gestionnaire du with")
+	}
+	H := s.oi[ent.Target]
+	s.used[H] = true
+	s.consumed[ent.Start] = true
+	maxEnd := 0
+	for _, e := range s.regionEnts(ent.Target, ent.Start, end) {
+		if e.End > maxEnd {
+			maxEnd = e.End
+		}
+	}
+	eIdx, ok := s.oi[maxEnd]
+	if !ok || eIdx > end {
+		fail("with hors région")
+	}
+	em := newE("", 15, "exitfn")
+	iv := newE("", 15, "iterval")
+	stb := st.copyS()
+	stb.push(em)
+	stb.push(iv)
+	ob := s.block(i+1, eIdx, stb, loops, comp)
+	k := eIdx
+	if k+4 < len(ins) && ins[k].Op == "LOAD_CONST" && ins[k+3].Op == "CALL" && ins[k+4].Op == "POP_TOP" {
+		k += 5
+	}
+	head := ctx.S
+	if iv.TgtSet {
+		head += " as " + iv.Tgt
+	}
+	var lines []string
+	if len(ob) == 1 && len(ob[0]) > 0 && strings.HasPrefix(ob[0][0], "with ") && strings.HasSuffix(ob[0][0], ":") {
+		lines = append([]string{"with " + head + ", " + ob[0][0][5:]}, ob[0][1:]...)
+	} else {
+		lines = append([]string{"with " + head + ":"}, s.bodyLines(ob)...)
+	}
+	*out = append(*out, lines)
+	return k
+}
+
+// ───────────── API ─────────────
+
+// decompileModule décompile un objet code de module en source Python.
+func decompileModule(co *Code) string {
+	d := newDec(co, "module")
+	return strings.Join(d.runSafe(), "\n") + "\n"
+}
+var opNames312 = [256]string{
+	"CACHE", "POP_TOP", "PUSH_NULL", "INTERPRETER_EXIT", "END_FOR", "END_SEND", "", "",
+	"", "NOP", "", "UNARY_NEGATIVE", "UNARY_NOT", "", "", "UNARY_INVERT",
+	"", "RESERVED", "", "", "", "", "", "",
+	"", "BINARY_SUBSCR", "BINARY_SLICE", "STORE_SLICE", "", "", "GET_LEN", "MATCH_MAPPING",
+	"MATCH_SEQUENCE", "MATCH_KEYS", "", "PUSH_EXC_INFO", "CHECK_EXC_MATCH", "CHECK_EG_MATCH", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "WITH_EXCEPT_START", "GET_AITER", "GET_ANEXT", "BEFORE_ASYNC_WITH", "BEFORE_WITH", "END_ASYNC_FOR", "CLEANUP_THROW",
+	"", "", "", "", "STORE_SUBSCR", "DELETE_SUBSCR", "", "",
+	"", "", "", "", "GET_ITER", "GET_YIELD_FROM_ITER", "", "LOAD_BUILD_CLASS",
+	"", "", "LOAD_ASSERTION_ERROR", "RETURN_GENERATOR", "", "", "", "",
+	"", "", "", "RETURN_VALUE", "", "SETUP_ANNOTATIONS", "", "LOAD_LOCALS",
+	"", "POP_EXCEPT", "STORE_NAME", "DELETE_NAME", "UNPACK_SEQUENCE", "FOR_ITER", "UNPACK_EX", "STORE_ATTR",
+	"DELETE_ATTR", "STORE_GLOBAL", "DELETE_GLOBAL", "SWAP", "LOAD_CONST", "LOAD_NAME", "BUILD_TUPLE", "BUILD_LIST",
+	"BUILD_SET", "BUILD_MAP", "LOAD_ATTR", "COMPARE_OP", "IMPORT_NAME", "IMPORT_FROM", "JUMP_FORWARD", "",
+	"", "", "POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE", "LOAD_GLOBAL", "IS_OP", "CONTAINS_OP", "RERAISE",
+	"COPY", "RETURN_CONST", "BINARY_OP", "SEND", "LOAD_FAST", "STORE_FAST", "DELETE_FAST", "LOAD_FAST_CHECK",
+	"POP_JUMP_IF_NOT_NONE", "POP_JUMP_IF_NONE", "RAISE_VARARGS", "GET_AWAITABLE", "MAKE_FUNCTION", "BUILD_SLICE", "JUMP_BACKWARD_NO_INTERRUPT", "MAKE_CELL",
+	"LOAD_CLOSURE", "LOAD_DEREF", "STORE_DEREF", "DELETE_DEREF", "JUMP_BACKWARD", "LOAD_SUPER_ATTR", "CALL_FUNCTION_EX", "LOAD_FAST_AND_CLEAR",
+	"EXTENDED_ARG", "LIST_APPEND", "SET_ADD", "MAP_ADD", "", "COPY_FREE_VARS", "YIELD_VALUE", "RESUME",
+	"MATCH_CLASS", "", "", "FORMAT_VALUE", "BUILD_CONST_KEY_MAP", "BUILD_STRING", "", "",
+	"", "", "LIST_EXTEND", "SET_UPDATE", "DICT_MERGE", "DICT_UPDATE", "", "",
+	"", "", "", "CALL", "KW_NAMES", "CALL_INTRINSIC_1", "CALL_INTRINSIC_2", "LOAD_FROM_DICT_OR_GLOBALS",
+	"LOAD_FROM_DICT_OR_DEREF", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "",
+	"", "", "", "", "", "INSTRUMENTED_LOAD_SUPER_ATTR", "INSTRUMENTED_POP_JUMP_IF_NONE", "INSTRUMENTED_POP_JUMP_IF_NOT_NONE",
+	"INSTRUMENTED_RESUME", "INSTRUMENTED_CALL", "INSTRUMENTED_RETURN_VALUE", "INSTRUMENTED_YIELD_VALUE", "INSTRUMENTED_CALL_FUNCTION_EX", "INSTRUMENTED_JUMP_FORWARD", "INSTRUMENTED_JUMP_BACKWARD", "INSTRUMENTED_RETURN_CONST",
+	"INSTRUMENTED_FOR_ITER", "INSTRUMENTED_POP_JUMP_IF_FALSE", "INSTRUMENTED_POP_JUMP_IF_TRUE", "INSTRUMENTED_END_FOR", "INSTRUMENTED_END_SEND", "INSTRUMENTED_INSTRUCTION", "INSTRUMENTED_LINE", "",
+}
