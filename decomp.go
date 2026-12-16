@@ -1,12 +1,5 @@
 package main
 
-// Décompilateur de bytecode Python 3.12 intégré (aucune dépendance externe).
-//
-// Principe : exécution symbolique de la pile (les expressions sont des chaînes
-// avec leur priorité) + reconstruction des structures de contrôle
-// (if/elif/else, while, for, try/except/finally, with, compréhensions…).
-// Les fonctions non reconnues sont remplacées par leur désassemblage commenté.
-
 import (
 	"fmt"
 	"math/big"
@@ -17,8 +10,6 @@ import (
 type failure struct{ msg string }
 
 func fail(msg string) { panic(&failure{msg}) }
-
-// ───────────── instructions ─────────────
 
 type Ins struct {
 	Off, Arg, Nxt, Tgt int
@@ -81,8 +72,6 @@ func decodeIns(co *Code) []*Ins {
 	return ins
 }
 
-// normalizeChains simplifie les comparaisons chaînées (a < b <= c) : le
-// compilateur duplique du code « mort » que l'on supprime ici.
 func normalizeChains(ins []*Ins) []*Ins {
 	oi := map[int]int{}
 	for k, x := range ins {
@@ -195,8 +184,6 @@ func parseExcTable(tb []byte) []excEntry {
 	return res
 }
 
-// ───────────── expressions ─────────────
-
 type E struct {
 	S      string
 	P      int
@@ -217,14 +204,14 @@ type E struct {
 	Val    any
 	Fresh  bool
 	Pairs  [][2]string
-	// import
+
 	ImpMod     string
 	ImpHasFrom bool
 	ImpLevel   int
-	// classdef
+
 	ClsName  string
 	ClsBases []string
-	// iterval : cible capturée
+
 	Tgt    string
 	TgtSet bool
 }
@@ -298,23 +285,21 @@ func indentLines(lines []string, n int) []string {
 	return res
 }
 
-// ───────────── pile ─────────────
-
 type Stack struct{ a []*E }
 
 func (s *Stack) push(e *E) { s.a = append(s.a, e) }
 func (s *Stack) pop() *E {
 	if len(s.a) == 0 {
-		fail("pile vide")
+		fail("empty stack")
 	}
 	e := s.a[len(s.a)-1]
 	s.a = s.a[:len(s.a)-1]
 	return e
 }
 func (s *Stack) n() int { return len(s.a) }
-func (s *Stack) at(k int) *E { // st[-k]
+func (s *Stack) at(k int) *E {
 	if k < 1 || k > len(s.a) {
-		fail("accès pile invalide")
+		fail("invalid stack access")
 	}
 	return s.a[len(s.a)-k]
 }
@@ -353,8 +338,6 @@ type whileInfo struct {
 }
 
 type stmt = []string
-
-// ───────────── décompilateur ─────────────
 
 type Dec struct {
 	co       *Code
@@ -409,26 +392,26 @@ func newDec(co *Code, mode string) *Dec {
 
 func (s *Dec) name(n int) string {
 	if n < 0 || n >= len(s.co.Names) {
-		fail("nom invalide")
+		fail("invalid name")
 	}
 	return s.co.Names[n]
 }
 func (s *Dec) fast(n int) string {
 	if n < 0 || n >= len(s.lpn) {
-		fail("variable locale invalide")
+		fail("invalid local variable")
 	}
 	return s.lpn[n]
 }
 func (s *Dec) tidx(n *Ins) int {
 	t, ok := s.oi[n.Tgt]
 	if !ok {
-		fail("cible de saut invalide")
+		fail("invalid jump target")
 	}
 	return t
 }
 func (s *Dec) constAt(n int) any {
 	if n < 0 || n >= len(s.co.Consts) {
-		fail("constante invalide")
+		fail("invalid constant")
 	}
 	return s.co.Consts[n]
 }
@@ -518,8 +501,6 @@ func (s *Dec) findWhiles() {
 	}
 }
 
-// ───────────── opérations d'expression ─────────────
-
 func unquoteName(s string) string {
 	if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') {
 		return s[1 : len(s)-1]
@@ -561,7 +542,7 @@ func (s *Dec) fstring(parts []*E) *E {
 		} else if p.K == "fv" {
 			b.WriteString(s.fvS(p))
 		} else {
-			fail("partie de f-string")
+			fail("f-string part")
 		}
 	}
 	return newE("f'"+b.String()+"'", 15, "fstr")
@@ -594,7 +575,6 @@ func (s *Dec) fvS(p *E) string {
 	return r + "}"
 }
 
-// tryStep exécute une étape en essayant ; renvoie false si impossible.
 func (s *Dec) tryStep(n *Ins, st *Stack) (ok bool) {
 	saved := s.kwnames
 	defer func() {
@@ -672,7 +652,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		if a >= 13 {
 			o, ok := binOps[a-13]
 			if !ok {
-				fail("opérateur binaire inconnu")
+				fail("unknown binary operator")
 			}
 			e := newE("("+l.S+" "+o+"= "+r.S+")", 0, "inplace")
 			e.Left, e.Right, e.Op = l, r, o
@@ -681,7 +661,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		}
 		o, ok := binOps[a]
 		if !ok {
-			fail("opérateur binaire inconnu")
+			fail("unknown binary operator")
 		}
 		p := binPrec[o]
 		var ls, rs string
@@ -795,7 +775,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		kt := st.pop()
 		ks, ok := kt.Val.([]any)
 		if !ok || len(ks) != a {
-			fail("clés de dict")
+			fail("dict keys")
 		}
 		vals := make([]string, a)
 		for i := a - 1; i >= 0; i-- {
@@ -838,7 +818,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 			st.push(newE("+"+par(x, 12), 12, "expr"))
 			return true
 		}
-		fail(fmt.Sprintf("intrinsèque %d", a))
+		fail(fmt.Sprintf("intrinsic %d", a))
 	case "FORMAT_VALUE":
 		var spec *E
 		if a&4 != 0 {
@@ -943,7 +923,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		return true
 	case "SWAP":
 		if a < 1 || a > st.n() {
-			fail("SWAP invalide")
+			fail("invalid SWAP")
 		}
 		l := len(st.a)
 		st.a[l-1], st.a[l-a] = st.a[l-a], st.a[l-1]
@@ -995,13 +975,13 @@ func (s *Dec) doCall(a int, st *Stack) bool {
 		args = append([]*E{second}, args...)
 	}
 	if nk > len(args) {
-		fail("kwnames incohérents")
+		fail("inconsistent kwnames")
 	}
 	pos := args[:len(args)-nk]
 	kws := args[len(args)-nk:]
 	if f.K == "buildclass" {
 		if len(pos) < 2 || pos[0].K != "func" {
-			fail("définition de classe")
+			fail("class definition")
 		}
 		e := newE("<class>", 15, "classdef")
 		e.Code = pos[0].Code
@@ -1050,7 +1030,7 @@ func (s *Dec) genexpr(code *Code, it *E) *E {
 func (s *Dec) makeFunction(a int, st *Stack) bool {
 	code := st.pop()
 	if code.K != "code" {
-		fail("MAKE_FUNCTION sans code")
+		fail("MAKE_FUNCTION without code")
 	}
 	var ann, kwd, dfl *E
 	if a&8 != 0 {
@@ -1075,8 +1055,6 @@ func (s *Dec) makeFunction(a int, st *Stack) bool {
 	st.push(e)
 	return true
 }
-
-// ───────────── conditions, affectations, définitions ─────────────
 
 func (s *Dec) neg(e *E) *E {
 	if e.K == "not" {
@@ -1137,7 +1115,6 @@ func (s *Dec) atomRun(j int, stl *Stack, end int) int {
 	return -1
 }
 
-// jumpExpr : (expression « saut pris », expression « on continue »).
 func (s *Dec) jumpExpr(v *E, op string) (*E, *E) {
 	switch op {
 	case "POP_JUMP_IF_FALSE":
@@ -1265,12 +1242,12 @@ func (s *Dec) parseCond(i int, st *Stack, end int, first *firstAtom) (*E, int, i
 				return s.mkBool("and", left, r)
 			}
 		}
-		fail("forme de condition")
+		fail("condition shape")
 		return nil
 	}
 	e := build(0, bestCnt)
 	if e == nil {
-		fail("condition vide")
+		fail("empty condition")
 	}
 	return e, hi, T
 }
@@ -1373,16 +1350,16 @@ func (s *Dec) emitDef(name string, v *E, out *[]stmt) {
 	switch x.K {
 	case "func":
 		if x.Code.Name != name {
-			fail("nom de fonction")
+			fail("function name")
 		}
 		lines = s.defLines(name, x)
 	case "classdef":
 		if x.ClsName != name {
-			fail("nom de classe")
+			fail("class name")
 		}
 		lines = s.classLines(name, x)
 	default:
-		fail("décorateur")
+		fail("decorator")
 	}
 	*out = append(*out, append(decos, lines...))
 }
@@ -1399,7 +1376,7 @@ func (s *Dec) sig(f *E) (string, string) {
 		need++
 	}
 	if len(names) < need {
-		fail("arguments incohérents")
+		fail("inconsistent arguments")
 	}
 	pos := names[:a]
 	kwo := names[a : a+ko]
@@ -1526,8 +1503,6 @@ func (s *Dec) lambdaE(f *E) *E {
 	return newE(h+": "+body, 1, "lambda")
 }
 
-// ───────────── points d'entrée ─────────────
-
 func (s *Dec) runSafe() (res []string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1535,7 +1510,7 @@ func (s *Dec) runSafe() (res []string) {
 			if f, ok := r.(*failure); ok {
 				msg = f.msg
 			} else {
-				msg = fmt.Sprint("erreur interne : ", r)
+				msg = fmt.Sprint("internal error: ", r)
 			}
 			decStats.bad++
 			res = fallbackLines(s.co, msg)
@@ -1544,7 +1519,7 @@ func (s *Dec) runSafe() (res []string) {
 	r := s.run()
 	for _, x := range s.copies {
 		if len(x.Chain) > 0 {
-			fail("affectation walrus")
+			fail("walrus assignment")
 		}
 	}
 	decStats.ok++
@@ -1556,7 +1531,7 @@ func (s *Dec) run() []string {
 	out := s.block(0, s.endMain, st, nil, nil)
 	for _, e := range s.exc {
 		if h, ok := s.oi[e.Target]; ok && h < len(s.ins) && s.ins[h].Op == "PUSH_EXC_INFO" && !s.used[h] {
-			fail("gestionnaire d'exception non consommé")
+			fail("unconsumed exception handler")
 		}
 	}
 	return s.finish(out)
@@ -1641,7 +1616,7 @@ func (s *Dec) runLambda() string {
 	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "return ") {
 		return out[0][0][7:]
 	}
-	fail("corps de lambda")
+	fail("lambda body")
 	return ""
 }
 
@@ -1655,7 +1630,7 @@ func (s *Dec) runGenexpr() string {
 	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "$GEN ") {
 		return out[0][0][5:]
 	}
-	fail("corps de génératrice")
+	fail("generator body")
 	return ""
 }
 
@@ -1693,15 +1668,13 @@ func describeArg(co *Code, x *Ins) string {
 }
 
 func fallbackLines(co *Code, why string) []string {
-	lines := []string{"# <décompilation impossible : " + why + ">", "# désassemblage de " + co.Name + " :"}
+	lines := []string{"# <decompilation failed: " + why + ">", "# disassembly of " + co.Name + ":"}
 	for _, x := range decodeIns(co) {
 		lines = append(lines, strings.TrimRight(fmt.Sprintf("#   %5d %-24s %d %s", x.Off, x.Op, x.Arg, describeArg(co, x)), " "))
 	}
 	lines = append(lines, "pass")
 	return lines
 }
-
-// ───────────── parcours des blocs ─────────────
 
 func (s *Dec) bodyLines(ob []stmt) []string {
 	var l []string
@@ -1784,14 +1757,14 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				i++
 				continue
 			}
-			fail("saut en avant")
+			fail("forward jump")
 		case "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT":
 			if len(loops) > 0 && n.Tgt == ins[loops[len(loops)-1].hdr].Off {
 				out = append(out, stmt{"continue"})
 				i++
 				continue
 			}
-			fail("saut en arrière")
+			fail("backward jump")
 		case "COPY":
 			if a == 1 && i+2 < len(ins) && (ins[i+1].Op == "POP_JUMP_IF_FALSE" || ins[i+1].Op == "POP_JUMP_IF_TRUE") && ins[i+2].Op == "POP_TOP" {
 				T := s.tidx(ins[i+1])
@@ -1799,7 +1772,7 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				stb := st.copyS()
 				ob := s.block(i+3, T, stb, loops, comp)
 				if len(ob) > 0 || stb.n() != st.n()+1 {
-					fail("opérateur booléen")
+					fail("boolean operator")
 				}
 				kind := "or"
 				if ins[i+1].Op == "POP_JUMP_IF_FALSE" {
@@ -1975,10 +1948,10 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				continue
 			}
 		case "END_FOR":
-			fail("END_FOR isolé")
+			fail("standalone END_FOR")
 		}
 		if !s.exprStep(n, st) {
-			fail("opération non supportée " + op)
+			fail("unsupported operation " + op)
 		}
 		i++
 	}
@@ -1989,7 +1962,7 @@ func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out 
 	s.doneHdr[i] = true
 	w := s.whiles[i]
 	if w.b >= end {
-		fail("while hors région")
+		fail("while outside region")
 	}
 	stb := st.copyS()
 	var ob []stmt
@@ -1998,7 +1971,7 @@ func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out 
 	if w.kind == "cond" {
 		e, hi, T := s.parseCond(i, st, end, nil)
 		if hi != w.h || T < w.b+1 {
-			fail("forme de while")
+			fail("while shape")
 		}
 		ob = s.block(hi, w.b-w.m, stb, withLoop(loops, loopCtx{i, exit}), comp)
 		head = "while " + e.S + ":"
@@ -2007,7 +1980,7 @@ func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out 
 		head = "while True:"
 	}
 	if stb.n() != st.n() {
-		fail("pile du while")
+		fail("while stack")
 	}
 	*out = append(*out, append([]string{head}, s.bodyLines(ob)...))
 	return exit
@@ -2018,7 +1991,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	v := st.pop()
 	e, hi, T := s.parseCond(i, st, end, &firstAtom{v, i})
 	if T > end {
-		fail("cible de condition hors région")
+		fail("condition target outside region")
 	}
 	if hi < T && ins[hi].Op == "LOAD_ASSERTION_ERROR" && ins[T-1].Op == "RAISE_VARARGS" && ins[T-1].Arg == 1 {
 		stb := st.copyS()
@@ -2052,7 +2025,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	ob := s.block(hi, bodyEnd, stb, loops, comp)
 	if elseEnd >= 0 {
 		if elseEnd > end {
-			fail("else hors région")
+			fail("else outside region")
 		}
 		ste := st.copyS()
 		oe := s.block(T, elseEnd, ste, loops, comp)
@@ -2061,7 +2034,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 			return elseEnd
 		}
 		if stb.n() != base || ste.n() != base {
-			fail("pile if/else")
+			fail("if/else stack")
 		}
 		lines := append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...)
 		if len(oe) == 1 && strings.HasPrefix(oe[0][0], "if ") {
@@ -2075,7 +2048,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 		return elseEnd
 	}
 	if stb.n() != base {
-		fail("pile du if")
+		fail("if stack")
 	}
 	*out = append(*out, append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...))
 	return T
@@ -2086,7 +2059,7 @@ func (s *Dec) forLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	n := ins[i]
 	X := s.tidx(n)
 	if X >= len(ins) || ins[X].Op != "END_FOR" {
-		fail("fin de for")
+		fail("end of for")
 	}
 	b := X
 	if jmpBwd[ins[X-1].Op] && ins[X-1].Tgt == n.Off {
@@ -2139,7 +2112,7 @@ func (s *Dec) forLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	ob := s.block(i+1, b, st, nl, comp)
 	dropIter()
 	if !iv.TgtSet {
-		fail("cible du for")
+		fail("for target")
 	}
 	*out = append(*out, append([]string{"for " + iv.Tgt + " in " + src.S + ":"}, s.bodyLines(ob)...))
 	return exit
@@ -2156,12 +2129,12 @@ func (s *Dec) compExpr(c *Comp) string {
 	switch c.kind {
 	case "dict":
 		if c.eltK == nil || c.eltV == nil {
-			fail("élément de compréhension")
+			fail("comprehension element")
 		}
 		return "{" + c.eltK.S + ": " + c.eltV.S + gens + "}"
 	}
 	if c.elt == nil {
-		fail("élément de compréhension")
+		fail("comprehension element")
 	}
 	switch c.kind {
 	case "list":
@@ -2171,8 +2144,6 @@ func (s *Dec) compExpr(c *Comp) string {
 	}
 	return "(" + c.elt.S + gens + ")"
 }
-
-// ───────────── try / except / finally / with ─────────────
 
 func (s *Dec) regionEnts(target, start, end int) []excEntry {
 	lim := len(s.co.Code)
@@ -2265,7 +2236,7 @@ func (s *Dec) finallyBody(h int, loops []loopCtx, comp *Comp) ([]*Ins, []stmt) {
 		r++
 	}
 	if r >= len(ins) {
-		fail("finally sans RERAISE")
+		fail("finally without RERAISE")
 	}
 	fin := ins[h+1 : r]
 	of := s.block(h+1, r, excStack(2), loops, comp)
@@ -2291,10 +2262,10 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	}
 	eIdx, ok := s.oi[maxEnd]
 	if !ok {
-		fail("fin de try introuvable")
+		fail("end of try not found")
 	}
 	if eIdx > end {
-		fail("try hors région")
+		fail("try outside region")
 	}
 	stb0 := st.copyS()
 	bodyOb := s.block(i, eIdx, stb0, loops, comp)
@@ -2306,7 +2277,7 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 		fin, of := s.finallyBody(H, loops, comp)
 		if len(fin) > 0 {
 			if q := s.findSeq(fin, i); q != -1 && q+len(fin) <= eIdx {
-				fail("finally dupliqué dans le corps")
+				fail("finally duplicated in body")
 			}
 		}
 		k := eIdx
@@ -2322,14 +2293,14 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 
 	C := s.handlerEnd(H)
 	if C < 0 {
-		fail("try sans bloc de nettoyage")
+		fail("try without cleanup block")
 	}
 	var clauses []exClause
 	j := H + 1
 	kAfter := -1
 	for {
 		if j >= len(ins) {
-			fail("gestionnaire tronqué")
+			fail("truncated handler")
 		}
 		op := ins[j].Op
 		if op == "RERAISE" {
@@ -2345,13 +2316,13 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 			stl := excStack(2)
 			for ins[j].Op != "CHECK_EXC_MATCH" {
 				if !s.exprStep(ins[j], stl) {
-					fail("type d'exception")
+					fail("exception type")
 				}
 				j++
 			}
 			typ = stl.pop().S
 			if ins[j+1].Op != "POP_JUMP_IF_FALSE" {
-				fail("forme de except")
+				fail("except shape")
 			}
 			nxt = s.tidx(ins[j+1])
 			nm := ins[j+2]
@@ -2362,14 +2333,14 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 			case storesSimple[nm.Op]:
 				name = s.fast(nm.Arg)
 			default:
-				fail("cible de except")
+				fail("except target")
 			}
 			c0, rend = j+3, nxt
 		}
 		rend2 := rend
 		if name != "" {
 			if !(rend-4 >= c0 && ins[rend-1].Op == "RERAISE" && ins[rend-4].Op == "LOAD_CONST" && ins[rend-3].Op == "STORE_FAST") {
-				fail("nettoyage du nom d'exception")
+				fail("exception name cleanup")
 			}
 			rend2 = rend - 4
 		}
@@ -2392,12 +2363,12 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 			rs := pe + 1
 			if name != "" {
 				if !(rs+2 < len(ins) && ins[rs].Op == "LOAD_CONST" && ins[rs+1].Op == "STORE_FAST" && ins[rs+2].Op == "DELETE_FAST") {
-					fail("sortie du except nommé")
+					fail("named except exit")
 				}
 				rs += 3
 			}
 			if rs > rend2 {
-				fail("except tronqué")
+				fail("truncated except")
 			}
 			rem := ins[rs:rend2]
 			term := false
@@ -2480,11 +2451,11 @@ func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	ins := s.ins
 	ctx := st.pop()
 	if i+1 >= len(ins) {
-		fail("with tronqué")
+		fail("truncated with")
 	}
 	ent, ok := s.excStart[ins[i+1].Off]
 	if !ok || s.handlerKind(ent) != "with" {
-		fail("gestionnaire du with")
+		fail("with handler")
 	}
 	H := s.oi[ent.Target]
 	s.used[H] = true
@@ -2497,7 +2468,7 @@ func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	}
 	eIdx, ok := s.oi[maxEnd]
 	if !ok || eIdx > end {
-		fail("with hors région")
+		fail("with outside region")
 	}
 	em := newE("", 15, "exitfn")
 	iv := newE("", 15, "iterval")
@@ -2523,13 +2494,11 @@ func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	return k
 }
 
-// ───────────── API ─────────────
-
-// decompileModule décompile un objet code de module en source Python.
 func decompileModule(co *Code) string {
 	d := newDec(co, "module")
 	return strings.Join(d.runSafe(), "\n") + "\n"
 }
+
 var opNames312 = [256]string{
 	"CACHE", "POP_TOP", "PUSH_NULL", "INTERPRETER_EXIT", "END_FOR", "END_SEND", "", "",
 	"", "NOP", "", "UNARY_NEGATIVE", "UNARY_NOT", "", "", "UNARY_INVERT",
