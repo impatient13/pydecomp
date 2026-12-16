@@ -1,7 +1,5 @@
 package main
 
-// Objets Python (constantes, objets code) et lecteur marshal complet.
-
 import (
 	"encoding/binary"
 	"errors"
@@ -18,21 +16,20 @@ type pyEllipsis struct{}
 type pyBytes string
 type pyFrozenSet []any
 
-// Code représente un objet code Python 3.11+.
 type Code struct {
 	ArgCount, PosOnly, KwOnly, StackSize, Flags int
-	Code                                       []byte
-	Consts                                     []any
-	Names                                      []string
-	LocalsPlus                                 []string
-	LocalsKinds                                []byte
-	Filename, Name, QualName                   string
-	FirstLine                                  int
-	LineTable, ExcTable                        []byte
+	Code                                        []byte
+	Consts                                      []any
+	Names                                       []string
+	LocalsPlus                                  []string
+	LocalsKinds                                 []byte
+	Filename, Name, QualName                    string
+	FirstLine                                   int
+	LineTable, ExcTable                         []byte
 }
 
 type pair struct{ k, v any }
-type null struct{} // TYPE_NULL (fin de dict) ≠ None
+type null struct{}
 
 type marshalReader struct {
 	b    []byte
@@ -40,7 +37,7 @@ type marshalReader struct {
 	refs []any
 }
 
-var errEOF = errors.New("marshal : fin de données inattendue")
+var errEOF = errors.New("marshal: unexpected end of data")
 
 func (r *marshalReader) take(n int) ([]byte, error) {
 	if n < 0 || r.pos+n > len(r.b) {
@@ -77,7 +74,7 @@ func (r *marshalReader) strN(n int) (string, error) {
 
 func (r *marshalReader) seq(n int) ([]any, error) {
 	if n < 0 || n > len(r.b) {
-		return nil, errors.New("marshal : taille de séquence invalide")
+		return nil, errors.New("marshal: invalid sequence size")
 	}
 	out := make([]any, 0, n)
 	for i := 0; i < n; i++ {
@@ -107,7 +104,7 @@ func (r *marshalReader) strTuple(what string) ([]string, error) {
 	}
 	l, ok := o.([]any)
 	if !ok {
-		return nil, fmt.Errorf("marshal : %s attendu (tuple)", what)
+		return nil, fmt.Errorf("marshal: expected %s (tuple)", what)
 	}
 	res := make([]string, len(l))
 	for i, x := range l {
@@ -131,7 +128,7 @@ func (r *marshalReader) readCode() (*Code, error) {
 	}
 	bc, ok := o.(pyBytes)
 	if !ok {
-		return nil, errors.New("marshal : co_code invalide")
+		return nil, errors.New("marshal: invalid co_code")
 	}
 	c.Code = []byte(bc)
 	o, err = r.obj(1)
@@ -178,7 +175,7 @@ func (r *marshalReader) readCode() (*Code, error) {
 
 func (r *marshalReader) obj(depth int) (any, error) {
 	if depth > 400 {
-		return nil, errors.New("marshal : imbrication trop profonde")
+		return nil, errors.New("marshal: nesting too deep")
 	}
 	c, err := r.u8()
 	if err != nil {
@@ -345,11 +342,11 @@ func (r *marshalReader) obj(depth int) (any, error) {
 			return nil, e
 		}
 		if n < 0 || n >= len(r.refs) {
-			return nil, errors.New("marshal : référence invalide")
+			return nil, errors.New("marshal: invalid reference")
 		}
 		v = r.refs[n]
 	default:
-		return nil, fmt.Errorf("marshal : type %q non supporté", t)
+		return nil, fmt.Errorf("marshal: unsupported type %q", t)
 	}
 	if err != nil {
 		return nil, err
@@ -360,10 +357,9 @@ func (r *marshalReader) obj(depth int) (any, error) {
 	return v, nil
 }
 
-// loadPyc lit un fichier .pyc (en-tête de 16 octets pour Python ≥ 3.7).
 func loadPyc(data []byte) (*Code, error) {
 	if len(data) < 17 {
-		return nil, errors.New("fichier .pyc trop court")
+		return nil, errors.New(".pyc file too short")
 	}
 	r := &marshalReader{b: data[16:]}
 	o, err := r.obj(0)
@@ -372,12 +368,10 @@ func loadPyc(data []byte) (*Code, error) {
 	}
 	c, ok := o.(*Code)
 	if !ok {
-		return nil, errors.New("le .pyc ne contient pas d'objet code")
+		return nil, errors.New("the .pyc does not contain a code object")
 	}
 	return c, nil
 }
-
-// ───────────── repr à la Python ─────────────
 
 func pyStrRepr(s string) string {
 	quote := '\''
@@ -445,7 +439,6 @@ func pyBytesRepr(s string) string {
 	return b.String()
 }
 
-// pyFloatStr reproduit repr(float) de Python.
 func pyFloatStr(f float64, addDot bool) string {
 	if math.IsInf(f, 1) {
 		return "inf"
@@ -460,7 +453,7 @@ func pyFloatStr(f float64, addDot bool) string {
 	if neg {
 		f = -f
 	}
-	e := strconv.FormatFloat(f, 'e', -1, 64) // d.ddddde±XX
+	e := strconv.FormatFloat(f, 'e', -1, 64)
 	mant, expS, _ := strings.Cut(e, "e")
 	exp, _ := strconv.Atoi(expS)
 	digits := strings.Replace(mant, ".", "", 1)
