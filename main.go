@@ -13,11 +13,8 @@ import (
 	"strings"
 )
 
-// ───────────────────────── Format PyInstaller ─────────────────────────
-
 var pyinstMagic = []byte("MEI\x0c\x0b\x0a\x0b\x0e")
 
-// Magic numbers .pyc (secours si aucun PYZ n'est présent), clé = version mineure 3.x
 var pycMagics = map[int][]byte{
 	6:  {0x33, 0x0d, 0x0d, 0x0a},
 	7:  {0x42, 0x0d, 0x0d, 0x0a},
@@ -51,16 +48,15 @@ func openArchive(path string) (*archive, error) {
 	}
 	idx := bytes.LastIndex(data, pyinstMagic)
 	if idx < 0 {
-		return nil, errors.New("signature PyInstaller (MEI) introuvable : pas un exécutable PyInstaller, ou fichier modifié/packé")
+		return nil, errors.New("PyInstaller signature (MEI) not found: not a PyInstaller executable, or the file was modified or packed")
 	}
 
-	// Cookie 2.0 = 24 octets ; 2.1+ = 88 octets (ajoute le nom de la lib Python sur 64 octets)
 	cookieSize := 24
 	if idx+24+64 <= len(data) && bytes.Contains(data[idx+24:idx+24+64], []byte("python")) {
 		cookieSize = 88
 	}
 	if idx+cookieSize > len(data) {
-		return nil, errors.New("cookie PyInstaller tronqué")
+		return nil, errors.New("truncated PyInstaller cookie")
 	}
 	be := binary.BigEndian
 	pkgLen := int(int32(be.Uint32(data[idx+8:])))
@@ -79,15 +75,14 @@ func openArchive(path string) (*archive, error) {
 	a.overlayPos = len(data) - (pkgLen + tail)
 	tocPos := a.overlayPos + tocOff
 	if a.overlayPos < 0 || tocPos < 0 || tocLen < 0 || tocPos+tocLen > len(data) {
-		return nil, errors.New("offsets PyInstaller incohérents")
+		return nil, errors.New("inconsistent PyInstaller offsets")
 	}
 
-	// Entrées : !IIIIBc (18 octets) + nom terminé par des \0
 	p, end := tocPos, tocPos+tocLen
 	for p+18 <= end {
 		size := int(be.Uint32(data[p:]))
 		if size < 18 || p+size > end {
-			return nil, errors.New("table des matières corrompue")
+			return nil, errors.New("corrupted table of contents")
 		}
 		name := bytes.TrimRight(data[p+18:p+size], "\x00")
 		a.entries = append(a.entries, tocEntry{
@@ -108,7 +103,7 @@ func (a *archive) entryData(e tocEntry) ([]byte, error) {
 	start := a.overlayPos + int(e.Pos)
 	end := start + int(e.CSize)
 	if start < 0 || end < start || end > len(a.data) {
-		return nil, errors.New("entrée hors limites")
+		return nil, errors.New("entry out of bounds")
 	}
 	raw := a.data[start:end]
 	if !e.Compressed {
@@ -126,7 +121,6 @@ func inflate(b []byte) ([]byte, error) {
 	return io.ReadAll(zr)
 }
 
-// Le magic number est recopié depuis l'en-tête d'un PYZ (le plus fiable).
 func (a *archive) detectMagic() {
 	for _, e := range a.entries {
 		if e.Type == 'z' || e.Type == 'Z' {
@@ -143,17 +137,16 @@ func (a *archive) detectMagic() {
 	}
 }
 
-// Ajoute l'en-tête .pyc si le code marshalé est « nu ».
 func (a *archive) withHeader(d []byte) ([]byte, error) {
 	if len(d) >= 4 && d[2] == 0x0d && d[3] == 0x0a {
-		return d, nil // en-tête déjà présent
+		return d, nil
 	}
 	if a.pycMagic == nil {
-		return nil, fmt.Errorf("magic number .pyc inconnu pour Python %d.%d", a.pyMajor, a.pyMinor)
+		return nil, fmt.Errorf("unknown .pyc magic number for Python %d.%d", a.pyMajor, a.pyMinor)
 	}
-	pad := 8 // ≤ 3.6 : magic + mtime + size
+	pad := 8
 	if a.pyMajor == 3 && a.pyMinor >= 7 {
-		pad = 12 // ≥ 3.7 : magic + flags + mtime/hash + size
+		pad = 12
 	}
 	out := make([]byte, 0, 4+pad+len(d))
 	out = append(out, a.pycMagic...)
@@ -161,10 +154,8 @@ func (a *archive) withHeader(d []byte) ([]byte, error) {
 	return append(out, d...), nil
 }
 
-// ───────────────────────── PYZ ─────────────────────────
-
 type pyzItem struct {
-	name               string
+	name              string
 	kind, pos, length int
 }
 
@@ -193,7 +184,7 @@ func pyzItems(v any) ([]pyzItem, error) {
 			}
 		}
 	default:
-		return nil, fmt.Errorf("structure de TOC inattendue (%T)", v)
+		return nil, fmt.Errorf("unexpected TOC structure (%T)", v)
 	}
 	var out []pyzItem
 	for _, p := range pairs {
@@ -210,16 +201,16 @@ func pyzItems(v any) ([]pyzItem, error) {
 
 func (a *archive) extractPYZ(data []byte, dir string) ([]string, error) {
 	if len(data) < 12 || string(data[:4]) != "PYZ\x00" {
-		return nil, errors.New("en-tête PYZ invalide")
+		return nil, errors.New("invalid PYZ header")
 	}
 	off := int(binary.BigEndian.Uint32(data[8:12]))
 	if off <= 0 || off >= len(data) {
-		return nil, errors.New("offset de TOC PYZ invalide")
+		return nil, errors.New("invalid PYZ TOC offset")
 	}
 	mr := &marshalReader{b: data[off:]}
 	v, err := mr.obj(0)
 	if err != nil {
-		return nil, fmt.Errorf("TOC du PYZ illisible (PYZ chiffré avec --key ?) : %w", err)
+		return nil, fmt.Errorf("unreadable PYZ TOC (PYZ encrypted with --key?): %w", err)
 	}
 	items, err := pyzItems(v)
 	if err != nil {
@@ -227,7 +218,7 @@ func (a *archive) extractPYZ(data []byte, dir string) ([]string, error) {
 	}
 	var out []string
 	for _, it := range items {
-		if it.kind < 0 || it.kind >= 2 { // 0 = module, 1 = package ; le reste = données
+		if it.kind < 0 || it.kind >= 2 {
 			continue
 		}
 		if it.pos < 0 || it.length < 0 || it.pos+it.length > len(data) {
@@ -259,15 +250,12 @@ func (a *archive) extractPYZ(data []byte, dir string) ([]string, error) {
 	return out, nil
 }
 
-// ───────────────────────── Utilitaires ─────────────────────────
-
-// Empêche toute écriture en dehors du dossier de sortie (path traversal).
 func safeJoin(base, name string) (string, error) {
 	name = strings.ReplaceAll(name, "\\", "/")
 	full := filepath.Join(base, filepath.FromSlash(name))
 	rel, err := filepath.Rel(base, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("chemin suspect ignoré : %q", name)
+		return "", fmt.Errorf("suspicious path ignored: %q", name)
 	}
 	return full, nil
 }
@@ -279,24 +267,21 @@ func writeFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// Scripts/modules générés par PyInstaller lui-même (pas le code de la cible).
 func isStub(path string) bool {
 	b := filepath.Base(path)
 	return strings.HasPrefix(b, "pyi_") || strings.HasPrefix(b, "pyiboot") || strings.HasPrefix(b, "pyimod")
 }
 
-// ───────────────────────── main ─────────────────────────
-
 type outFile struct{ path, kind string }
 
 func main() {
-	outDir := flag.String("o", "", "dossier de sortie (défaut : <fichier>_extracted)")
-	list := flag.Bool("list", false, "affiche seulement la table des matières")
-	fAll := flag.Bool("all", false, "TOUT : extrait les .pyc et les .pyz, puis les décompile en .py")
-	fDec := flag.Bool("decompile", false, "extrait les .pyc ET les .pyz (sans les décompiler)")
-	fPyc := flag.Bool("pyc", false, "extrait seulement les .pyc (script principal + modules)")
-	fPyz := flag.Bool("pyz", false, "extrait seulement le contenu des .pyz")
-	fData := flag.Bool("data", false, "écrit aussi les binaires/données embarqués (dll, fichiers…)")
+	outDir := flag.String("o", "", "output directory (default: <file>_extracted)")
+	list := flag.Bool("list", false, "only print the table of contents")
+	fAll := flag.Bool("all", false, "EVERYTHING: extract the .pyc and .pyz files, then decompile them to .py")
+	fDec := flag.Bool("decompile", false, "extract the .pyc AND .pyz files (without decompiling)")
+	fPyc := flag.Bool("pyc", false, "extract only the .pyc files (main script + modules)")
+	fPyz := flag.Bool("pyz", false, "extract only the contents of the .pyz files")
+	fData := flag.Bool("data", false, "also write embedded binaries/data (dlls, files...)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage : %s [options] <executable>\n\n", filepath.Base(os.Args[0]))
 		flag.PrintDefaults()
@@ -307,7 +292,7 @@ func main() {
 		os.Exit(2)
 	}
 	file := flag.Arg(0)
-	if flag.NArg() > 1 { // autorise « prog app.exe -all »
+	if flag.NArg() > 1 {
 		flag.CommandLine.Parse(flag.Args()[1:])
 	}
 
@@ -315,7 +300,7 @@ func main() {
 	wantPYZ := *fAll || *fDec || *fPyz
 	wantPY := *fAll
 	if !wantPYC && !wantPYZ && !*list {
-		wantPYC, wantPYZ = true, true // sans option : comme -decompile
+		wantPYC, wantPYZ = true, true
 	}
 
 	a, err := openArchive(file)
@@ -323,7 +308,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Erreur :", err)
 		os.Exit(1)
 	}
-	fmt.Printf("PyInstaller détecté — Python %d.%d — %d entrées\n", a.pyMajor, a.pyMinor, len(a.entries))
+	fmt.Printf("PyInstaller detected - Python %d.%d - %d entries\n", a.pyMajor, a.pyMinor, len(a.entries))
 
 	if *list {
 		for _, e := range a.entries {
@@ -348,7 +333,7 @@ func main() {
 		case 'd', 'o':
 			continue
 
-		case 's', 'm', 'M': // script d'entrée / modules → .pyc
+		case 's', 'm', 'M':
 			if !wantPYC {
 				continue
 			}
@@ -378,7 +363,7 @@ func main() {
 			files = append(files, outFile{path, kind})
 			nPyc++
 
-		case 'z', 'Z': // archive PYZ
+		case 'z', 'Z':
 			if !wantPYZ {
 				continue
 			}
@@ -403,7 +388,7 @@ func main() {
 			}
 			nPyz += len(got)
 
-		default: // binaires / données
+		default:
 			if !*fData {
 				continue
 			}
@@ -426,20 +411,19 @@ func main() {
 	fmt.Printf("\nExtraction : %d .pyc + %d modules PYZ dans %s\n", nPyc, nPyz, dir)
 	for _, f := range files {
 		if f.kind == "script" && !isStub(f.path) {
-			fmt.Printf("Point d'entrée probable : %s\n", f.path)
+			fmt.Printf("Probable entry point: %s\n", f.path)
 		}
 	}
 	if !wantPY {
 		return
 	}
 
-	// ── .pyc → .py (décompilateur intégré, aucune dépendance) ──
 	if !(a.pyMajor == 3 && a.pyMinor == 12) {
-		fmt.Fprintf(os.Stderr, "\nLe décompilateur intégré gère pour l'instant Python 3.12 ; cet exécutable utilise Python %d.%d.\n", a.pyMajor, a.pyMinor)
+		fmt.Fprintf(os.Stderr, "\nThe built-in decompiler currently supports Python 3.12 only; this executable uses Python %d.%d.\n", a.pyMajor, a.pyMinor)
 		fmt.Fprintf(os.Stderr, "Les .pyc/.pyz sont extraits dans %s (le support d'une autre version demande sa table d'opcodes).\n", dir)
 		os.Exit(1)
 	}
-	fmt.Println("\nDécompilation intégrée (Python 3.12)…")
+	fmt.Println("\nBuilt-in decompilation (Python 3.12)...")
 	okFiles, badFiles := 0, 0
 	for _, f := range files {
 		if isStub(f.path) {
@@ -463,14 +447,13 @@ func main() {
 		}
 		okFiles++
 	}
-	fmt.Printf("Fichiers : %d décompilés, %d en erreur — code Python dans %s\n", okFiles, badFiles, filepath.Join(dir, "py"))
-	fmt.Printf("Fonctions : %d reconstruites, %d remplacées par leur désassemblage (commentaires '# <décompilation impossible…>')\n", decStats.ok, decStats.bad)
+	fmt.Printf("Files: %d decompiled, %d failed - Python code in %s\n", okFiles, badFiles, filepath.Join(dir, "py"))
+	fmt.Printf("Functions: %d reconstructed, %d replaced by their disassembly (comments '# <decompilation failed...>')\n", decStats.ok, decStats.bad)
 	if okFiles == 0 {
 		os.Exit(1)
 	}
 }
 
-// decompileFile lit un .pyc et renvoie le code source reconstruit.
 func decompileFile(path string) (src string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
