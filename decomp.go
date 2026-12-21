@@ -24,50 +24,194 @@ var storesSimple = map[string]bool{"STORE_FAST": true, "STORE_NAME": true, "STOR
 var pureOps = map[string]bool{}
 
 func init() {
-	for _, n := range []string{"LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_CONST", "LOAD_NAME", "LOAD_GLOBAL", "LOAD_DEREF", "LOAD_ATTR", "LOAD_SUPER_ATTR", "BINARY_OP", "BINARY_SUBSCR", "BINARY_SLICE", "COMPARE_OP", "IS_OP", "CONTAINS_OP", "UNARY_NOT", "UNARY_NEGATIVE", "UNARY_INVERT", "CALL", "KW_NAMES", "PUSH_NULL", "BUILD_LIST", "BUILD_TUPLE", "BUILD_SET", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "BUILD_STRING", "BUILD_SLICE", "FORMAT_VALUE", "COPY", "SWAP", "LIST_EXTEND", "LIST_APPEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE", "CALL_FUNCTION_EX", "CALL_INTRINSIC_1", "LOAD_CLASSDEREF", "LOAD_CLOSURE", "CHAIN_LINK"} {
+	for _, n := range []string{"LOAD_SMALL_INT", "LOAD_COMMON_CONSTANT", "CALL_KW", "CALL_FUNCTION", "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_CONST", "LOAD_NAME", "LOAD_GLOBAL", "LOAD_DEREF", "LOAD_ATTR", "LOAD_SUPER_ATTR", "BINARY_OP", "BINARY_SUBSCR", "BINARY_SLICE", "COMPARE_OP", "IS_OP", "CONTAINS_OP", "UNARY_NOT", "UNARY_NEGATIVE", "UNARY_INVERT", "CALL", "KW_NAMES", "PUSH_NULL", "BUILD_LIST", "BUILD_TUPLE", "BUILD_SET", "BUILD_MAP", "BUILD_CONST_KEY_MAP", "BUILD_STRING", "BUILD_SLICE", "FORMAT_VALUE", "COPY", "SWAP", "LIST_EXTEND", "LIST_APPEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE", "CALL_FUNCTION_EX", "CALL_INTRINSIC_1", "LOAD_CLASSDEREF", "LOAD_CLOSURE", "CHAIN_LINK"} {
 		pureOps[n] = true
 	}
 }
 
+var oldOperators = map[string]int{"ADD": 0, "AND": 1, "FLOOR_DIVIDE": 2, "LSHIFT": 3, "MATRIX_MULTIPLY": 4, "MULTIPLY": 5, "MODULO": 6, "OR": 7, "POWER": 8, "RSHIFT": 9, "SUBTRACT": 10, "TRUE_DIVIDE": 11, "DIVIDE": 11, "XOR": 12}
+
 func decodeIns(co *Code) []*Ins {
-	code := co.Code
-	n := len(code)
+	v, code := co.Version, co.Code
+	table := opcodes[v]
 	var ins []*Ins
-	ext := 0
-	start := -1
-	for i := 0; i+1 < n; i += 2 {
-		op := opNames312[code[i]]
-		arg := int(code[i+1])
-		if op == "EXTENDED_ARG" {
-			if start < 0 {
-				start = i
+	unit := 1
+	if v >= 310 {
+		unit = 2
+	}
+	for i := 0; i < len(code); {
+		off, arg := i, 0
+		var op string
+		for {
+			if i >= len(code) {
+				fail("Truncated EXTENDED_ARG")
 			}
-			ext = (ext | arg) << 8
-			continue
-		}
-		arg |= ext
-		ext = 0
-		off := i
-		if start >= 0 {
-			off = start
-			start = -1
+			id := code[i]
+			i++
+			op = table[id]
+			if op == "" {
+				op = fmt.Sprintf("OP_%d", id)
+			}
+			if v >= 306 {
+				if i >= len(code) {
+					fail("Truncated instruction")
+				}
+				arg = arg<<8 | int(code[i])
+				i++
+			} else if id >= 90 {
+				if i+2 > len(code) {
+					fail("Truncated argument")
+				}
+				arg = arg<<16 | int(code[i]) | int(code[i+1])<<8
+				i += 2
+			}
+			if arg < 0 || arg > 0x7fffffff {
+				fail("Invalid argument")
+			}
+			if op != "EXTENDED_ARG" {
+				break
+			}
 		}
 		if op == "CACHE" {
 			continue
 		}
-		ins = append(ins, &Ins{Off: off, Op: op, Arg: arg, Tgt: -1})
-	}
-	for k, x := range ins {
-		if k+1 < len(ins) {
-			x.Nxt = ins[k+1].Off
-		} else {
-			x.Nxt = n
+		if v >= 311 {
+			for i+1 < len(code) && code[i] == 0 {
+				i += 2
+			}
 		}
-		if jmpFwd[x.Op] {
-			x.Tgt = x.Nxt + 2*x.Arg
-		} else if jmpBwd[x.Op] {
-			x.Tgt = x.Nxt - 2*x.Arg
+		target := -1
+		if strings.HasPrefix(op, "POP_JUMP_BACKWARD_") {
+			target = i - unit*arg
+			op = strings.Replace(op, "BACKWARD_", "", 1)
+		} else if strings.HasPrefix(op, "POP_JUMP_FORWARD_") {
+			op = strings.Replace(op, "FORWARD_", "", 1)
+		} else if op == "JUMP_ABSOLUTE" || v < 311 && condJ[op] {
+			target = unit * arg
+
+			if v < 203 && target+3 < len(code) && table[code[target]] == "SET_LINENO" && table[code[target+3]] == "FOR_ITER" {
+				target += 3
+			}
+			if op == "JUMP_ABSOLUTE" {
+				op = "JUMP_FORWARD"
+				if target <= off {
+					op = "JUMP_BACKWARD"
+				}
+			}
 		}
+		if target == -1 {
+			if jmpFwd[op] {
+				target = i + unit*arg
+			} else if jmpBwd[op] {
+				target = i - unit*arg
+			}
+		}
+		switch op {
+		case "NOT_TAKEN":
+			continue
+		case "TO_BOOL":
+			if i+1 < len(code) && condJ[table[code[i]]] {
+				op = table[code[i]]
+				arg = int(code[i+1])
+				i += 2
+				for i+1 < len(code) && code[i] == 0 {
+					i += 2
+				}
+				target = i + unit*arg
+			} else {
+				op = "NOP"
+			}
+		case "SET_LINENO", "PRECALL", "SETUP_LOOP", "POP_BLOCK":
+			op = "NOP"
+		case "LOAD_FAST_BORROW":
+			op = "LOAD_FAST"
+		case "IMPORT_NAME":
+			if v >= 315 {
+				arg >>= 2
+			}
+		case "LOAD_ATTR":
+			if v < 312 {
+				arg *= 2
+			}
+		case "LOAD_METHOD":
+			op = "LOAD_ATTR"
+			arg = arg*2 + 1
+		case "LOAD_GLOBAL":
+			if v < 311 {
+				arg *= 2
+			}
+		case "LOAD_DEREF", "STORE_DEREF", "DELETE_DEREF", "LOAD_CLOSURE", "LOAD_CLASSDEREF":
+			arg += co.DerefBase
+		case "COMPARE_OP":
+			if v >= 313 {
+				arg = (arg >> 5) << 4
+			} else if v < 312 {
+				if arg < 6 {
+					arg <<= 4
+				} else if arg < 8 {
+					op = "CONTAINS_OP"
+					arg -= 6
+				} else if arg < 10 {
+					op = "IS_OP"
+					arg -= 8
+				} else {
+					op = "OLD_COMPARE"
+				}
+			}
+		case "BINARY_OP":
+			if arg == 26 {
+				op = "BINARY_SUBSCR"
+			}
+		case "FORMAT_SIMPLE":
+			op = "FORMAT_VALUE"
+			arg = 0
+		case "FORMAT_WITH_SPEC":
+			op = "FORMAT_VALUE"
+			arg = 4
+		case "CALL_METHOD":
+			op = "CALL"
+		case "CALL_FUNCTION_KW":
+			if v >= 306 {
+				op = "CALL_KW"
+			}
+		case "DUP_TOP":
+			op = "COPY"
+			arg = 1
+		case "ROT_TWO":
+			op = "SWAP"
+			arg = 2
+		case "LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW", "STORE_FAST_STORE_FAST", "STORE_FAST_LOAD_FAST":
+			first := "LOAD_FAST"
+			if strings.HasPrefix(op, "STORE") {
+				first = "STORE_FAST"
+			}
+			ins = append(ins, &Ins{Off: off, Op: first, Arg: arg >> 4, Nxt: off + 1, Tgt: -1})
+			off++
+			arg &= 15
+			if op == "STORE_FAST_STORE_FAST" {
+				op = "STORE_FAST"
+			} else {
+				op = "LOAD_FAST"
+			}
+		case "SET_FUNCTION_ATTRIBUTE":
+			if len(ins) > 0 && ins[len(ins)-1].Op == "MAKE_FUNCTION" && arg < 16 {
+				last := ins[len(ins)-1]
+				last.Arg |= arg
+				last.Nxt = i
+				continue
+			}
+		default:
+			if kind, name, ok := strings.Cut(op, "_"); ok && (kind == "BINARY" || kind == "INPLACE") {
+				if idx, found := oldOperators[name]; found {
+					op = "BINARY_OP"
+					arg = idx
+					if kind == "INPLACE" {
+						arg += 13
+					}
+				}
+			}
+		}
+		ins = append(ins, &Ins{Off: off, Op: op, Arg: arg, Nxt: i, Tgt: target})
 	}
 	return ins
 }
@@ -99,11 +243,16 @@ func normalizeChains(ins []*Ins) []*Ins {
 			out = append(out, link)
 			if s, ok := oi[l1]; ok && !dead[s] {
 				e := s
-				for e < n && !terms[ins[e].Op] {
-					e++
-				}
-				for q := s; q <= e && q < n; q++ {
-					dead[q] = true
+				if e+1 < n && ins[e].Op == "SWAP" && ins[e+1].Op == "POP_TOP" && s > 0 && (ins[s-1].Op == "JUMP_FORWARD" || ins[s-1].Op == "RETURN_VALUE") {
+					dead[e] = true
+					dead[e+1] = true
+				} else {
+					for e < n && !terms[ins[e].Op] {
+						e++
+					}
+					for q := s; q <= e && q < n; q++ {
+						dead[q] = true
+					}
 				}
 			}
 			k += used
@@ -290,7 +439,7 @@ type Stack struct{ a []*E }
 func (s *Stack) push(e *E) { s.a = append(s.a, e) }
 func (s *Stack) pop() *E {
 	if len(s.a) == 0 {
-		fail("empty stack")
+		fail("Empty stack")
 	}
 	e := s.a[len(s.a)-1]
 	s.a = s.a[:len(s.a)-1]
@@ -299,7 +448,7 @@ func (s *Stack) pop() *E {
 func (s *Stack) n() int { return len(s.a) }
 func (s *Stack) at(k int) *E {
 	if k < 1 || k > len(s.a) {
-		fail("invalid stack access")
+		fail("Invalid stack index")
 	}
 	return s.a[len(s.a)-k]
 }
@@ -340,23 +489,24 @@ type whileInfo struct {
 type stmt = []string
 
 type Dec struct {
-	co       *Code
-	mode     string
-	ins      []*Ins
-	oi       map[int]int
-	exc      []excEntry
-	lpn      []string
-	kwnames  []string
-	gl, nl   []string
-	endMain  int
-	doneHdr  map[int]bool
-	genexp   bool
-	copies   []*E
-	skipset  map[int]bool
-	consumed map[int]bool
-	used     map[int]bool
-	excStart map[int]excEntry
-	whiles   map[int]whileInfo
+	depth, steps int
+	co           *Code
+	mode         string
+	ins          []*Ins
+	oi           map[int]int
+	exc          []excEntry
+	lpn          []string
+	kwnames      []string
+	gl, nl       []string
+	endMain      int
+	doneHdr      map[int]bool
+	genexp       bool
+	copies       []*E
+	skipset      map[int]bool
+	consumed     map[int]bool
+	used         map[int]bool
+	excStart     map[int]excEntry
+	whiles       map[int]whileInfo
 }
 
 var decStats = struct{ ok, bad int }{}
@@ -364,17 +514,79 @@ var decStats = struct{ ok, bad int }{}
 func newDec(co *Code, mode string) *Dec {
 	s := &Dec{co: co, mode: mode}
 	s.ins = normalizeChains(decodeIns(co))
+	if co.Version >= 314 {
+		ins := s.ins
+		var out []*Ins
+		for i := 0; i < len(ins); i++ {
+			n := ins[i]
+
+			if mode == "class" && i+1 < len(ins) {
+				next := ins[i+1]
+				if next.Op == "STORE_NAME" {
+					switch s.name(next.Arg) {
+					case "__firstlineno__", "__static_attributes__", "__classdictcell__":
+						i++
+						continue
+					}
+				}
+				if n.Op == "LOAD_LOCALS" && next.Op == "STORE_DEREF" {
+					i++
+					continue
+				}
+				if n.Op == "LOAD_FAST" && next.Op == "COPY" && i+2 < len(ins) && ins[i+2].Op == "STORE_NAME" && s.name(ins[i+2].Arg) == "__classcell__" {
+					break
+				}
+			}
+
+			if n.Op == "COPY" && i+4 < len(ins) && ins[i+1].Op == "LOAD_COMMON_CONSTANT" && ins[i+2].Op == "IS_OP" && ins[i+3].Op == "POP_JUMP_IF_FALSE" && ins[i+4].Op == "POP_TOP" {
+				for j := i + 5; j < len(ins); j++ {
+					if ins[j].Off == ins[i+3].Tgt && ins[j].Op == "PUSH_NULL" {
+						i = j
+						n = ins[j]
+						break
+					}
+				}
+			}
+
+			if n.Op == "COPY" && i+5 < len(ins) && ins[i+1].Op == "LOAD_SPECIAL" && ins[i+1].Arg == 1 && ins[i+4].Op == "LOAD_SPECIAL" && ins[i+5].Op == "CALL" {
+				n.Op = "BEFORE_WITH"
+				i += 5
+				n.Nxt = ins[i].Nxt
+			}
+			out = append(out, n)
+		}
+		s.ins = out
+	}
 	s.oi = map[int]int{}
 	for k, x := range s.ins {
 		s.oi[x.Off] = k
 	}
 	s.oi[len(co.Code)] = len(s.ins)
+	if co.Version >= 313 {
+		for k, x := range s.ins {
+			if condJ[x.Op] {
+				for off := x.Off + 2; off < x.Nxt; off += 2 {
+					s.oi[off] = k
+				}
+			}
+		}
+	}
 	s.exc = parseExcTable(co.ExcTable)
 	s.lpn = co.LocalsPlus
 	s.endMain = len(s.ins)
 	for _, e := range s.exc {
 		if t, ok := s.oi[e.Target]; ok && t < s.endMain {
 			s.endMain = t
+		}
+	}
+	for _, e := range s.exc {
+		if t, ok := s.oi[e.Target]; co.Version >= 314 && ok && t > s.endMain && t < len(s.ins) && s.ins[t].Op == "PUSH_EXC_INFO" {
+			for j := t + 1; j < len(s.ins) && s.ins[j].Op != "RERAISE"; j++ {
+				if s.ins[j].Op == "JUMP_FORWARD" && s.ins[j].Tgt > s.ins[t].Off {
+					s.endMain = len(s.ins)
+					break
+				}
+			}
 		}
 	}
 	s.doneHdr = map[int]bool{}
@@ -392,26 +604,26 @@ func newDec(co *Code, mode string) *Dec {
 
 func (s *Dec) name(n int) string {
 	if n < 0 || n >= len(s.co.Names) {
-		fail("invalid name")
+		fail("Invalid name")
 	}
 	return s.co.Names[n]
 }
 func (s *Dec) fast(n int) string {
 	if n < 0 || n >= len(s.lpn) {
-		fail("invalid local variable")
+		fail("Invalid local")
 	}
 	return s.lpn[n]
 }
 func (s *Dec) tidx(n *Ins) int {
 	t, ok := s.oi[n.Tgt]
 	if !ok {
-		fail("invalid jump target")
+		fail(fmt.Sprintf("Invalid jump target %d", n.Tgt))
 	}
 	return t
 }
 func (s *Dec) constAt(n int) any {
 	if n < 0 || n >= len(s.co.Consts) {
-		fail("invalid constant")
+		fail("Invalid constant")
 	}
 	return s.co.Consts[n]
 }
@@ -432,7 +644,7 @@ func (s *Dec) findWhiles() {
 	var regs []reg
 	for b := 0; b < len(ins); b++ {
 		x := ins[b]
-		if !jmpBwd[x.Op] || b >= s.endMain {
+		if !jmpBwd[x.Op] || b >= s.endMain || (b > 0 && ins[b-1].Op == "POP_EXCEPT") {
 			continue
 		}
 		h, ok := s.oi[x.Tgt]
@@ -475,7 +687,7 @@ func (s *Dec) findWhiles() {
 	}
 	for b := 0; b < len(ins); b++ {
 		x := ins[b]
-		if !jmpBwd[x.Op] || b >= s.endMain {
+		if !jmpBwd[x.Op] || b >= s.endMain || (b > 0 && ins[b-1].Op == "POP_EXCEPT") {
 			continue
 		}
 		h, ok := s.oi[x.Tgt]
@@ -509,6 +721,18 @@ func unquoteName(s string) string {
 }
 
 func (s *Dec) subs(k *E) string {
+	if sl, ok := k.Val.(pySlice); ok && len(sl) == 3 {
+		parts := make([]string, 3)
+		for i, v := range sl {
+			if _, none := v.(pyNone); !none {
+				parts[i] = pyRepr(v)
+			}
+		}
+		if parts[2] == "" {
+			parts = parts[:2]
+		}
+		return strings.Join(parts, ":")
+	}
 	if k.K == "tuple" && len(k.Items) > 0 {
 		r := strings.Join(k.Items, ", ")
 		if len(k.Items) == 1 {
@@ -542,7 +766,7 @@ func (s *Dec) fstring(parts []*E) *E {
 		} else if p.K == "fv" {
 			b.WriteString(s.fvS(p))
 		} else {
-			fail("f-string part")
+			fail("Invalid f-string item")
 		}
 	}
 	return newE("f'"+b.String()+"'", 15, "fstr")
@@ -615,7 +839,33 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		}
 		st.push(newE(s.name(a>>1), 15, "expr"))
 		return true
+	case "LOAD_SMALL_INT":
+		st.push(constExpr(int64(a)))
+		return true
+	case "LOAD_COMMON_CONSTANT":
+		common := []string{"AssertionError", "NotImplementedError", "tuple", "all", "any", "list", "set"}
+		if a < len(common) {
+			st.push(newE(common[a], 15, "expr"))
+		} else {
+			st.push(constExpr([]any{pyNone{}, "", true, false, int64(-1)}[a-7]))
+		}
+		return true
+	case "CONVERT_VALUE":
+		val := st.pop()
+		val.OpI = a
+		st.push(val)
+		return true
 	case "PUSH_NULL":
+		if s.co.Version >= 314 && s.oi[n.Off]+1 < len(s.ins) && s.ins[s.oi[n.Off]+1].Op == "CALL_FUNCTION_EX" {
+			st.push(newE("", 15, "null"))
+			return true
+		}
+		if s.co.Version >= 313 {
+			f := st.pop()
+			st.push(newE("", 15, "null"))
+			st.push(f)
+			return true
+		}
 		st.push(newE("", 15, "null"))
 		return true
 	case "LOAD_BUILD_CLASS":
@@ -652,7 +902,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		if a >= 13 {
 			o, ok := binOps[a-13]
 			if !ok {
-				fail("unknown binary operator")
+				fail("Unknown binary operator")
 			}
 			e := newE("("+l.S+" "+o+"= "+r.S+")", 0, "inplace")
 			e.Left, e.Right, e.Op = l, r, o
@@ -661,7 +911,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		}
 		o, ok := binOps[a]
 		if !ok {
-			fail("unknown binary operator")
+			fail("Unknown binary operator")
 		}
 		p := binPrec[o]
 		var ls, rs string
@@ -775,7 +1025,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		kt := st.pop()
 		ks, ok := kt.Val.([]any)
 		if !ok || len(ks) != a {
-			fail("dict keys")
+			fail("Invalid dict keys")
 		}
 		vals := make([]string, a)
 		for i := a - 1; i >= 0; i-- {
@@ -818,7 +1068,7 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 			st.push(newE("+"+par(x, 12), 12, "expr"))
 			return true
 		}
-		fail(fmt.Sprintf("intrinsic %d", a))
+		fail(fmt.Sprintf("Unsupported intrinsic %d", a))
 	case "FORMAT_VALUE":
 		var spec *E
 		if a&4 != 0 {
@@ -827,6 +1077,10 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		v := st.pop()
 		e := newE("", 15, "fv")
 		e.Left, e.Right, e.OpI = v, spec, a&3
+		if s.co.Version >= 313 && v.OpI != 0 {
+			e.OpI = v.OpI
+		}
+		e.S = s.fstring([]*E{e}).S
 		st.push(e)
 		return true
 	case "BUILD_STRING":
@@ -852,11 +1106,37 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 			s.kwnames[i] = asString(x)
 		}
 		return true
-	case "CALL":
+	case "CALL_FUNCTION", "CALL_KW", "CALL":
+		if op == "CALL_KW" {
+			keys, ok := st.pop().Val.([]any)
+			if !ok {
+				fail("Invalid keyword names")
+			}
+			for _, key := range keys {
+				s.kwnames = append(s.kwnames, asString(key))
+			}
+		}
+		if op == "CALL_FUNCTION" && s.co.Version < 306 && a >= 256 {
+			fail("Legacy keyword call")
+		}
+		if s.co.Version < 311 && op != "CALL" {
+			idx := st.n() - a - 1
+			if idx < 0 {
+				fail("Invalid call")
+			}
+			st.a = append(st.a, nil)
+			copy(st.a[idx+1:], st.a[idx:])
+			st.a[idx] = newE("", 15, "null")
+		}
 		return s.doCall(a, st)
 	case "CALL_FUNCTION_EX":
 		var kw *E
-		if a&1 != 0 {
+		if s.co.Version >= 314 {
+			kw = st.pop()
+			if kw.K == "null" {
+				kw = nil
+			}
+		} else if a&1 != 0 {
 			kw = st.pop()
 		}
 		ar := st.pop()
@@ -875,8 +1155,10 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 			args = append(args, "*"+par(ar, 6))
 		}
 		if kw != nil {
-			if kw.K == "dict" {
-				args = append(args, kw.Items...)
+			if kw.K == "dict" && len(kw.Items) == 1 && strings.HasPrefix(kw.Items[0], "**") {
+				args = append(args, kw.Items[0])
+			} else if kw.K == "dict" {
+				args = append(args, "**"+kw.S)
 			} else {
 				args = append(args, "**"+par(kw, 6))
 			}
@@ -884,6 +1166,22 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		st.push(newE(par(f, 15)+"("+strings.Join(args, ", ")+")", 15, "expr"))
 		return true
 	case "MAKE_FUNCTION":
+		if s.co.Version >= 303 && s.co.Version < 311 {
+			st.pop()
+		}
+		if s.co.Version < 306 && a != 0 {
+			if a > 255 || a >= st.n() {
+				fail("Legacy parameters")
+			}
+			code := st.pop()
+			items := make([]string, a)
+			for j := a - 1; j >= 0; j-- {
+				items[j] = st.pop().S
+			}
+			st.push(mkList("tuple", items))
+			st.push(code)
+			a = 1
+		}
 		return s.makeFunction(a, st)
 	case "COPY":
 		k0 := s.oi[n.Off]
@@ -923,19 +1221,22 @@ func (s *Dec) exprStep(n *Ins, st *Stack) bool {
 		return true
 	case "SWAP":
 		if a < 1 || a > st.n() {
-			fail("invalid SWAP")
+			fail(fmt.Sprintf("Invalid SWAP at %d", n.Off))
 		}
 		l := len(st.a)
 		st.a[l-1], st.a[l-a] = st.a[l-a], st.a[l-1]
 		return true
 	case "IMPORT_NAME":
 		fl := st.pop()
-		lv := st.pop()
+		lv := constExpr(int64(0))
+		if s.co.Version >= 205 {
+			lv = st.pop()
+		}
 		e := newE("", 15, "import")
 		e.ImpMod = s.name(a)
 		_, isNone := fl.Val.(pyNone)
 		e.ImpHasFrom = !isNone
-		if l, ok := lv.Val.(int64); ok {
+		if l, ok := lv.Val.(int64); ok && l > 0 {
 			e.ImpLevel = int(l)
 		}
 		st.push(e)
@@ -961,6 +1262,9 @@ func (s *Dec) doCall(a int, st *Stack) bool {
 	kwn := s.kwnames
 	s.kwnames = nil
 	nk := len(kwn)
+	if a > st.n() {
+		fail("Invalid call")
+	}
 	args := make([]*E, a)
 	for i := a - 1; i >= 0; i-- {
 		args[i] = st.pop()
@@ -975,13 +1279,13 @@ func (s *Dec) doCall(a int, st *Stack) bool {
 		args = append([]*E{second}, args...)
 	}
 	if nk > len(args) {
-		fail("inconsistent kwnames")
+		fail("Invalid keyword count")
 	}
 	pos := args[:len(args)-nk]
 	kws := args[len(args)-nk:]
 	if f.K == "buildclass" {
 		if len(pos) < 2 || pos[0].K != "func" {
-			fail("class definition")
+			fail("Invalid class definition")
 		}
 		e := newE("<class>", 15, "classdef")
 		e.Code = pos[0].Code
@@ -1030,7 +1334,7 @@ func (s *Dec) genexpr(code *Code, it *E) *E {
 func (s *Dec) makeFunction(a int, st *Stack) bool {
 	code := st.pop()
 	if code.K != "code" {
-		fail("MAKE_FUNCTION without code")
+		fail("Missing function code")
 	}
 	var ann, kwd, dfl *E
 	if a&8 != 0 {
@@ -1242,12 +1546,12 @@ func (s *Dec) parseCond(i int, st *Stack, end int, first *firstAtom) (*E, int, i
 				return s.mkBool("and", left, r)
 			}
 		}
-		fail("condition shape")
+		fail("Invalid condition")
 		return nil
 	}
 	e := build(0, bestCnt)
 	if e == nil {
-		fail("empty condition")
+		fail("Empty condition")
 	}
 	return e, hi, T
 }
@@ -1293,7 +1597,8 @@ func (s *Dec) assign(tgt string, v *E, out *[]stmt) {
 		}
 		first := strings.Split(v.ImpMod, ".")[0]
 		if tgt != first {
-			fail("import as")
+			*out = append(*out, stmt{"import " + v.ImpMod + " as " + tgt})
+			return
 		}
 		*out = append(*out, stmt{"import " + v.ImpMod})
 		return
@@ -1350,16 +1655,16 @@ func (s *Dec) emitDef(name string, v *E, out *[]stmt) {
 	switch x.K {
 	case "func":
 		if x.Code.Name != name {
-			fail("function name")
+			fail("Invalid function name")
 		}
 		lines = s.defLines(name, x)
 	case "classdef":
 		if x.ClsName != name {
-			fail("class name")
+			fail("Invalid class name")
 		}
 		lines = s.classLines(name, x)
 	default:
-		fail("decorator")
+		fail("Invalid decorator")
 	}
 	*out = append(*out, append(decos, lines...))
 }
@@ -1376,7 +1681,7 @@ func (s *Dec) sig(f *E) (string, string) {
 		need++
 	}
 	if len(names) < need {
-		fail("inconsistent arguments")
+		fail("Invalid arguments")
 	}
 	pos := names[:a]
 	kwo := names[a : a+ko]
@@ -1506,20 +1811,14 @@ func (s *Dec) lambdaE(f *E) *E {
 func (s *Dec) runSafe() (res []string) {
 	defer func() {
 		if r := recover(); r != nil {
-			msg := ""
-			if f, ok := r.(*failure); ok {
-				msg = f.msg
-			} else {
-				msg = fmt.Sprint("internal error: ", r)
-			}
 			decStats.bad++
-			res = fallbackLines(s.co, msg)
+			res = []string{"pass"}
 		}
 	}()
 	r := s.run()
 	for _, x := range s.copies {
 		if len(x.Chain) > 0 {
-			fail("walrus assignment")
+			fail("Unsupported assignment expression")
 		}
 	}
 	decStats.ok++
@@ -1528,10 +1827,11 @@ func (s *Dec) runSafe() (res []string) {
 
 func (s *Dec) run() []string {
 	st := &Stack{}
+
 	out := s.block(0, s.endMain, st, nil, nil)
 	for _, e := range s.exc {
 		if h, ok := s.oi[e.Target]; ok && h < len(s.ins) && s.ins[h].Op == "PUSH_EXC_INFO" && !s.used[h] {
-			fail("unconsumed exception handler")
+			fail("Unused exception handler")
 		}
 	}
 	return s.finish(out)
@@ -1551,7 +1851,7 @@ func (s *Dec) finish(out []stmt) []string {
 		if len(s.nl) > 0 {
 			pre = append(pre, stmt{"nonlocal " + joinUniqueSorted(s.nl)})
 		}
-		if len(co.Consts) > 0 {
+		if len(co.Consts) > 0 && (co.Version < 314 || co.Flags&0x4000000 != 0) {
 			if d, ok := co.Consts[0].(string); ok {
 				pre = append(pre, stmt{pyRepr(d)})
 			}
@@ -1616,7 +1916,17 @@ func (s *Dec) runLambda() string {
 	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "return ") {
 		return out[0][0][7:]
 	}
-	fail("lambda body")
+	if len(out) == 1 && len(out[0]) == 1 && out[0][0] == "return" {
+		return "None"
+	}
+	if len(out) == 2 && len(out[1]) == 1 && out[1][0] == "return" {
+		out[1][0] = "return None"
+	}
+	if len(out) == 2 && len(out[0]) == 2 && len(out[1]) == 1 && strings.HasPrefix(out[0][0], "if ") && strings.HasPrefix(strings.TrimSpace(out[0][1]), "return ") && strings.HasPrefix(out[1][0], "return ") {
+		return strings.TrimSpace(out[0][1])[7:] + " if " + strings.TrimSuffix(out[0][0][3:], ":") + " else " + out[1][0][7:]
+	}
+
+	fail("Invalid lambda body")
 	return ""
 }
 
@@ -1630,50 +1940,8 @@ func (s *Dec) runGenexpr() string {
 	if len(out) == 1 && len(out[0]) == 1 && strings.HasPrefix(out[0][0], "$GEN ") {
 		return out[0][0][5:]
 	}
-	fail("generator body")
+	fail("Invalid generator body")
 	return ""
-}
-
-func describeArg(co *Code, x *Ins) string {
-	nameAt := func(i int) string {
-		if i >= 0 && i < len(co.Names) {
-			return co.Names[i]
-		}
-		return ""
-	}
-	fastAt := func(i int) string {
-		if i >= 0 && i < len(co.LocalsPlus) {
-			return co.LocalsPlus[i]
-		}
-		return ""
-	}
-	switch x.Op {
-	case "LOAD_CONST", "RETURN_CONST", "KW_NAMES":
-		if x.Arg < len(co.Consts) {
-			return pyRepr(co.Consts[x.Arg])
-		}
-	case "LOAD_GLOBAL":
-		return nameAt(x.Arg >> 1)
-	case "LOAD_ATTR":
-		return nameAt(x.Arg >> 1)
-	case "LOAD_NAME", "STORE_NAME", "STORE_ATTR", "STORE_GLOBAL", "IMPORT_NAME", "IMPORT_FROM", "DELETE_NAME", "DELETE_ATTR", "DELETE_GLOBAL":
-		return nameAt(x.Arg)
-	case "LOAD_FAST", "STORE_FAST", "LOAD_DEREF", "STORE_DEREF", "DELETE_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_AND_CLEAR", "LOAD_CLOSURE", "MAKE_CELL":
-		return fastAt(x.Arg)
-	}
-	if x.Tgt >= 0 {
-		return fmt.Sprintf("-> %d", x.Tgt)
-	}
-	return ""
-}
-
-func fallbackLines(co *Code, why string) []string {
-	lines := []string{"# <decompilation failed: " + why + ">", "# disassembly of " + co.Name + ":"}
-	for _, x := range decodeIns(co) {
-		lines = append(lines, strings.TrimRight(fmt.Sprintf("#   %5d %-24s %d %s", x.Off, x.Op, x.Arg, describeArg(co, x)), " "))
-	}
-	lines = append(lines, "pass")
-	return lines
 }
 
 func (s *Dec) bodyLines(ob []stmt) []string {
@@ -1703,7 +1971,19 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 	var out []stmt
 	ins := s.ins
 	co := s.co
+
+	s.depth++
+	defer func() { s.depth-- }()
+	if s.depth > 300 {
+		fail("Block nesting too deep")
+	}
+	previous := -1
 	for i < end {
+		s.steps++
+		if i <= previous || s.steps > 50*len(ins)+1000 {
+			fail("Unknown control flow cycle")
+		}
+		previous = i
 		n := ins[i]
 		op, a := n.Op, n.Arg
 		if s.skipset[i] {
@@ -1757,22 +2037,26 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				i++
 				continue
 			}
-			fail("forward jump")
+			fail("Unexpected forward jump")
 		case "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT":
 			if len(loops) > 0 && n.Tgt == ins[loops[len(loops)-1].hdr].Off {
 				out = append(out, stmt{"continue"})
 				i++
 				continue
 			}
-			fail("backward jump")
+			fail(fmt.Sprintf("Backward jump %d -> %d, end %d", n.Off, n.Tgt, end))
 		case "COPY":
 			if a == 1 && i+2 < len(ins) && (ins[i+1].Op == "POP_JUMP_IF_FALSE" || ins[i+1].Op == "POP_JUMP_IF_TRUE") && ins[i+2].Op == "POP_TOP" {
 				T := s.tidx(ins[i+1])
 				left := st.pop()
 				stb := st.copyS()
-				ob := s.block(i+3, T, stb, loops, comp)
+				stop := T
+				if T > 0 && T < len(ins) && ins[T].Op == "RETURN_VALUE" && ins[T-1].Op == "RETURN_VALUE" {
+					stop--
+				}
+				ob := s.block(i+3, stop, stb, loops, comp)
 				if len(ob) > 0 || stb.n() != st.n()+1 {
-					fail("boolean operator")
+					fail("Invalid boolean operator")
 				}
 				kind := "or"
 				if ins[i+1].Op == "POP_JUMP_IF_FALSE" {
@@ -1784,6 +2068,10 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 			}
 		case "RETURN_VALUE":
 			v := st.pop()
+			if s.mode == "module" && v.S == "None" {
+				i++
+				continue
+			}
 			if v.K != "closure" {
 				if v.S == "None" {
 					out = append(out, stmt{"return"})
@@ -1813,6 +2101,20 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				x := st.pop()
 				out = append(out, stmt{"raise " + x.S + " from " + c.S})
 			}
+			i++
+			continue
+		case "PRINT_ITEM":
+			line := "print " + st.pop().S
+			if i+1 < len(ins) && ins[i+1].Op == "PRINT_NEWLINE" {
+				i++
+			} else {
+				line += ","
+			}
+			out = append(out, stmt{line})
+			i++
+			continue
+		case "PRINT_NEWLINE":
+			out = append(out, stmt{"print"})
 			i++
 			continue
 		case "POP_TOP":
@@ -1948,10 +2250,10 @@ func (s *Dec) block(i, end int, st *Stack, loops []loopCtx, comp *Comp) []stmt {
 				continue
 			}
 		case "END_FOR":
-			fail("standalone END_FOR")
+			fail("Unexpected END_FOR")
 		}
 		if !s.exprStep(n, st) {
-			fail("unsupported operation " + op)
+			fail("Unsupported opcode " + op)
 		}
 		i++
 	}
@@ -1962,16 +2264,34 @@ func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out 
 	s.doneHdr[i] = true
 	w := s.whiles[i]
 	if w.b >= end {
-		fail("while outside region")
+		fail("While out of bounds")
 	}
 	stb := st.copyS()
 	var ob []stmt
 	var head string
 	exit := w.b + 1
-	if w.kind == "cond" {
+	if w.kind == "true" && s.co.Version >= 313 {
+		for j := i; j < w.b; j++ {
+			if condJ[s.ins[j].Op] && s.tidx(s.ins[j]) == exit {
+				w.kind = "head"
+				break
+			}
+			if !pureOps[s.ins[j].Op] {
+				break
+			}
+		}
+	}
+	if w.kind == "head" {
+		e, hi, T := s.parseCond(i, st, end, nil)
+		if T != exit {
+			fail("Invalid loop condition")
+		}
+		ob = s.block(hi, w.b, stb, withLoop(loops, loopCtx{i, exit}), comp)
+		head = "while " + e.S + ":"
+	} else if w.kind == "cond" {
 		e, hi, T := s.parseCond(i, st, end, nil)
 		if hi != w.h || T < w.b+1 {
-			fail("while shape")
+			fail("Invalid while loop")
 		}
 		ob = s.block(hi, w.b-w.m, stb, withLoop(loops, loopCtx{i, exit}), comp)
 		head = "while " + e.S + ":"
@@ -1980,7 +2300,7 @@ func (s *Dec) whileLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out 
 		head = "while True:"
 	}
 	if stb.n() != st.n() {
-		fail("while stack")
+		fail("Invalid while stack")
 	}
 	*out = append(*out, append([]string{head}, s.bodyLines(ob)...))
 	return exit
@@ -1991,7 +2311,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	v := st.pop()
 	e, hi, T := s.parseCond(i, st, end, &firstAtom{v, i})
 	if T > end {
-		fail("condition target outside region")
+		fail("Condition out of bounds")
 	}
 	if hi < T && ins[hi].Op == "LOAD_ASSERTION_ERROR" && ins[T-1].Op == "RAISE_VARARGS" && ins[T-1].Arg == 1 {
 		stb := st.copyS()
@@ -2025,7 +2345,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	ob := s.block(hi, bodyEnd, stb, loops, comp)
 	if elseEnd >= 0 {
 		if elseEnd > end {
-			fail("else outside region")
+			fail(fmt.Sprintf("Else out of bounds %d / %d", ins[elseEnd].Off, ins[end].Off))
 		}
 		ste := st.copyS()
 		oe := s.block(T, elseEnd, ste, loops, comp)
@@ -2034,7 +2354,7 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 			return elseEnd
 		}
 		if stb.n() != base || ste.n() != base {
-			fail("if/else stack")
+			fail("Invalid if/else stack")
 		}
 		lines := append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...)
 		if len(oe) == 1 && strings.HasPrefix(oe[0][0], "if ") {
@@ -2047,8 +2367,8 @@ func (s *Dec) condStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 		*out = append(*out, lines)
 		return elseEnd
 	}
-	if stb.n() != base {
-		fail("if stack")
+	if stb.n() != base && !terms[last.Op] && !(last.Op == "POP_ITER" && stb.n() < base) {
+		fail("Invalid if stack")
 	}
 	*out = append(*out, append([]string{"if " + e.S + ":"}, s.bodyLines(ob)...))
 	return T
@@ -2058,14 +2378,20 @@ func (s *Dec) forLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	ins := s.ins
 	n := ins[i]
 	X := s.tidx(n)
-	if X >= len(ins) || ins[X].Op != "END_FOR" {
-		fail("end of for")
+	if X <= 0 || X > len(ins) || s.co.Version >= 312 && (X == len(ins) || ins[X].Op != "END_FOR") {
+		fail("Invalid loop end")
 	}
 	b := X
 	if jmpBwd[ins[X-1].Op] && ins[X-1].Tgt == n.Off {
 		b = X - 1
 	}
-	exit := X + 1
+	exit := X
+	if s.co.Version >= 312 {
+		exit++
+	}
+	if s.co.Version >= 313 && exit < len(ins) && (ins[exit].Op == "POP_ITER" || ins[exit].Op == "POP_TOP") {
+		exit++
+	}
 	it := st.at(1)
 	iv := newE("", 15, "iterval")
 	nl := withLoop(loops, loopCtx{i, exit})
@@ -2108,11 +2434,12 @@ func (s *Dec) forLoop(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 		dropIter()
 		return exit
 	}
-	st.push(iv)
-	ob := s.block(i+1, b, st, nl, comp)
+	bodyStack := st.copyS()
+	bodyStack.push(iv)
+	ob := s.block(i+1, b, bodyStack, nl, comp)
 	dropIter()
 	if !iv.TgtSet {
-		fail("for target")
+		fail("Invalid loop target")
 	}
 	*out = append(*out, append([]string{"for " + iv.Tgt + " in " + src.S + ":"}, s.bodyLines(ob)...))
 	return exit
@@ -2129,12 +2456,12 @@ func (s *Dec) compExpr(c *Comp) string {
 	switch c.kind {
 	case "dict":
 		if c.eltK == nil || c.eltV == nil {
-			fail("comprehension element")
+			fail("Invalid comprehension item")
 		}
 		return "{" + c.eltK.S + ": " + c.eltV.S + gens + "}"
 	}
 	if c.elt == nil {
-		fail("comprehension element")
+		fail("Invalid comprehension item")
 	}
 	switch c.kind {
 	case "list":
@@ -2236,7 +2563,7 @@ func (s *Dec) finallyBody(h int, loops []loopCtx, comp *Comp) ([]*Ins, []stmt) {
 		r++
 	}
 	if r >= len(ins) {
-		fail("finally without RERAISE")
+		fail("Missing RERAISE")
 	}
 	fin := ins[h+1 : r]
 	of := s.block(h+1, r, excStack(2), loops, comp)
@@ -2256,19 +2583,44 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	s.used[H] = true
 	maxEnd := 0
 	for _, e := range s.regionEnts(ent.Target, ent.Start, end) {
+		s.consumed[e.Start] = true
 		if e.End > maxEnd {
 			maxEnd = e.End
 		}
 	}
 	eIdx, ok := s.oi[maxEnd]
 	if !ok {
-		fail("end of try not found")
+		fail(fmt.Sprintf("Missing try end %d", maxEnd))
+	}
+	if eIdx > end && end < len(ins) && jmpBwd[ins[end].Op] && eIdx == end+1 {
+		eIdx = end
 	}
 	if eIdx > end {
-		fail("try outside region")
+		fail(fmt.Sprintf("Try out of bounds %d / %d", maxEnd, ins[end].Off))
+	}
+
+	for eIdx+1 < end && ins[eIdx].Op == "LOAD_CONST" && ins[eIdx+1].Op == "RETURN_VALUE" {
+		eIdx += 2
+	}
+	if eIdx < end && ins[eIdx].Op == "RETURN_VALUE" && eIdx > 0 && ins[eIdx-1].Op == "POP_TOP" {
+		eIdx++
 	}
 	stb0 := st.copyS()
-	bodyOb := s.block(i, eIdx, stb0, loops, comp)
+	bodyEnd := eIdx
+
+	if eIdx == H {
+		for j := i + 1; j < eIdx; j++ {
+			if ins[j].Op == "PUSH_EXC_INFO" && jmpBwd[ins[j-1].Op] {
+				bodyEnd = j
+				break
+			}
+		}
+	}
+	bodyOb := s.block(i, bodyEnd, stb0, loops, comp)
+	if stb0.n() > st.n() && eIdx+2 < len(ins) && ins[eIdx].Op == "SWAP" && ins[eIdx+1].Op == "POP_TOP" && ins[eIdx+2].Op == "RETURN_VALUE" {
+		bodyOb = append(bodyOb, stmt{"return " + stb0.pop().S})
+		eIdx += 3
+	}
 	if stb0.n() > st.n() && eIdx < len(ins) && ins[eIdx].Op == "RETURN_VALUE" {
 		bodyOb = append(bodyOb, s.block(eIdx, eIdx+1, stb0, loops, comp)...)
 		eIdx++
@@ -2277,7 +2629,7 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 		fin, of := s.finallyBody(H, loops, comp)
 		if len(fin) > 0 {
 			if q := s.findSeq(fin, i); q != -1 && q+len(fin) <= eIdx {
-				fail("finally duplicated in body")
+				fail("Duplicate finally block")
 			}
 		}
 		k := eIdx
@@ -2293,14 +2645,14 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 
 	C := s.handlerEnd(H)
 	if C < 0 {
-		fail("try without cleanup block")
+		fail("Missing try cleanup")
 	}
 	var clauses []exClause
 	j := H + 1
 	kAfter := -1
 	for {
 		if j >= len(ins) {
-			fail("truncated handler")
+			fail("Truncated handler")
 		}
 		op := ins[j].Op
 		if op == "RERAISE" {
@@ -2316,15 +2668,18 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 			stl := excStack(2)
 			for ins[j].Op != "CHECK_EXC_MATCH" {
 				if !s.exprStep(ins[j], stl) {
-					fail("exception type")
+					fail("Invalid exception type")
 				}
 				j++
 			}
 			typ = stl.pop().S
 			if ins[j+1].Op != "POP_JUMP_IF_FALSE" {
-				fail("except shape")
+				fail("Invalid except block")
 			}
 			nxt = s.tidx(ins[j+1])
+			if nxt <= j+1 {
+				fail("Exception handler cycle")
+			}
 			nm := ins[j+2]
 			switch {
 			case nm.Op == "POP_TOP":
@@ -2333,19 +2688,19 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 			case storesSimple[nm.Op]:
 				name = s.fast(nm.Arg)
 			default:
-				fail("except target")
+				fail("Invalid except target")
 			}
 			c0, rend = j+3, nxt
 		}
 		rend2 := rend
 		if name != "" {
 			if !(rend-4 >= c0 && ins[rend-1].Op == "RERAISE" && ins[rend-4].Op == "LOAD_CONST" && ins[rend-3].Op == "STORE_FAST") {
-				fail("exception name cleanup")
+				fail("Invalid exception cleanup")
 			}
 			rend2 = rend - 4
 		}
 		pe := -1
-		for q := rend2 - 1; q >= c0; q-- {
+		for q := c0; q < rend2; q++ {
 			if ins[q].Op == "POP_EXCEPT" {
 				pe = q
 				break
@@ -2353,6 +2708,7 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 		}
 		sth := excStack(1)
 		var ob []stmt
+
 		if pe < 0 {
 			ob = s.block(c0, rend2, sth, loops, comp)
 		} else {
@@ -2361,18 +2717,27 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 				sth.pop()
 			}
 			rs := pe + 1
+			for rs < rend2 && ins[rs].Op == "POP_EXCEPT" {
+				rs++
+			}
+			if rs < rend2 && ins[rs].Op == "JUMP_BACKWARD_NO_INTERRUPT" && s.tidx(ins[rs]) <= eIdx {
+				rend2 = rs + 1
+			}
 			if name != "" {
 				if !(rs+2 < len(ins) && ins[rs].Op == "LOAD_CONST" && ins[rs+1].Op == "STORE_FAST" && ins[rs+2].Op == "DELETE_FAST") {
-					fail("named except exit")
+					fail("Invalid except exit")
 				}
 				rs += 3
 			}
 			if rs > rend2 {
-				fail("truncated except")
+				fail("Truncated except block")
 			}
 			rem := ins[rs:rend2]
 			term := false
-			if len(rem) == 0 {
+			if len(rem) == 3 && rem[0].Op == "POP_TOP" && rem[1].Op == "LOAD_CONST" && rem[2].Op == "RETURN_VALUE" && len(loops) > 0 {
+				ob = append(ob, stmt{"return"})
+				term = true
+			} else if len(rem) == 0 {
 				term = true
 			} else if len(rem) == 1 && (jmpFwd[rem[0].Op] || jmpBwd[rem[0].Op]) && rem[0].Op != "FOR_ITER" {
 				ka := s.tidx(rem[0])
@@ -2420,7 +2785,10 @@ func (s *Dec) tryStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *[
 	}
 	k := eIdx
 	if kAfter > eIdx {
-		oe := s.block(eIdx, kAfter, st.copyS(), loops, comp)
+		var oe []stmt
+		if eIdx != H {
+			oe = s.block(eIdx, kAfter, st.copyS(), loops, comp)
+		}
 		if len(oe) > 0 {
 			lines = append(lines, "else:")
 			lines = append(lines, s.bodyLines(oe)...)
@@ -2451,34 +2819,53 @@ func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	ins := s.ins
 	ctx := st.pop()
 	if i+1 >= len(ins) {
-		fail("truncated with")
+		fail("Truncated with block")
 	}
 	ent, ok := s.excStart[ins[i+1].Off]
 	if !ok || s.handlerKind(ent) != "with" {
-		fail("with handler")
+		fail("Invalid with handler")
 	}
 	H := s.oi[ent.Target]
 	s.used[H] = true
 	s.consumed[ent.Start] = true
 	maxEnd := 0
 	for _, e := range s.regionEnts(ent.Target, ent.Start, end) {
+		s.consumed[e.Start] = true
 		if e.End > maxEnd {
 			maxEnd = e.End
 		}
 	}
 	eIdx, ok := s.oi[maxEnd]
+	for _, nested := range s.exc {
+		if nested.Start >= ent.Start && (nested.Start < maxEnd || nested.Start == maxEnd+2 && ins[eIdx].Op == "NOP") && nested.End > maxEnd && nested.Target != ent.Target && s.handlerKind(nested) == "except" {
+			maxEnd = nested.End
+			eIdx, ok = s.oi[maxEnd]
+		}
+	}
 	if !ok || eIdx > end {
-		fail("with outside region")
+		fail("With out of bounds")
 	}
 	em := newE("", 15, "exitfn")
 	iv := newE("", 15, "iterval")
 	stb := st.copyS()
+	if s.co.Version >= 314 {
+		stb.push(em)
+	}
 	stb.push(em)
 	stb.push(iv)
 	ob := s.block(i+1, eIdx, stb, loops, comp)
 	k := eIdx
+	returned := false
+	if k+1 < len(ins) && ins[k].Op == "SWAP" && ins[k+1].Op == "SWAP" && stb.n() > st.n()+2 {
+		returned = true
+		ob = append(ob, stmt{"return " + stb.pop().S})
+		k += 2
+	}
 	if k+4 < len(ins) && ins[k].Op == "LOAD_CONST" && ins[k+3].Op == "CALL" && ins[k+4].Op == "POP_TOP" {
 		k += 5
+	}
+	if returned && k < end && k < len(ins) && ins[k].Op == "RETURN_VALUE" {
+		k++
 	}
 	head := ctx.S
 	if iv.TgtSet {
@@ -2494,42 +2881,13 @@ func (s *Dec) withStmt(i, end int, st *Stack, loops []loopCtx, comp *Comp, out *
 	return k
 }
 
+const sourceHeader = `# Decompiled with pydecomp
+# Github: https://github.com/impatient13/pydecomp
+# Dev by vyv
+
+`
+
 func decompileModule(co *Code) string {
 	d := newDec(co, "module")
-	return strings.Join(d.runSafe(), "\n") + "\n"
-}
-
-var opNames312 = [256]string{
-	"CACHE", "POP_TOP", "PUSH_NULL", "INTERPRETER_EXIT", "END_FOR", "END_SEND", "", "",
-	"", "NOP", "", "UNARY_NEGATIVE", "UNARY_NOT", "", "", "UNARY_INVERT",
-	"", "RESERVED", "", "", "", "", "", "",
-	"", "BINARY_SUBSCR", "BINARY_SLICE", "STORE_SLICE", "", "", "GET_LEN", "MATCH_MAPPING",
-	"MATCH_SEQUENCE", "MATCH_KEYS", "", "PUSH_EXC_INFO", "CHECK_EXC_MATCH", "CHECK_EG_MATCH", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "WITH_EXCEPT_START", "GET_AITER", "GET_ANEXT", "BEFORE_ASYNC_WITH", "BEFORE_WITH", "END_ASYNC_FOR", "CLEANUP_THROW",
-	"", "", "", "", "STORE_SUBSCR", "DELETE_SUBSCR", "", "",
-	"", "", "", "", "GET_ITER", "GET_YIELD_FROM_ITER", "", "LOAD_BUILD_CLASS",
-	"", "", "LOAD_ASSERTION_ERROR", "RETURN_GENERATOR", "", "", "", "",
-	"", "", "", "RETURN_VALUE", "", "SETUP_ANNOTATIONS", "", "LOAD_LOCALS",
-	"", "POP_EXCEPT", "STORE_NAME", "DELETE_NAME", "UNPACK_SEQUENCE", "FOR_ITER", "UNPACK_EX", "STORE_ATTR",
-	"DELETE_ATTR", "STORE_GLOBAL", "DELETE_GLOBAL", "SWAP", "LOAD_CONST", "LOAD_NAME", "BUILD_TUPLE", "BUILD_LIST",
-	"BUILD_SET", "BUILD_MAP", "LOAD_ATTR", "COMPARE_OP", "IMPORT_NAME", "IMPORT_FROM", "JUMP_FORWARD", "",
-	"", "", "POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE", "LOAD_GLOBAL", "IS_OP", "CONTAINS_OP", "RERAISE",
-	"COPY", "RETURN_CONST", "BINARY_OP", "SEND", "LOAD_FAST", "STORE_FAST", "DELETE_FAST", "LOAD_FAST_CHECK",
-	"POP_JUMP_IF_NOT_NONE", "POP_JUMP_IF_NONE", "RAISE_VARARGS", "GET_AWAITABLE", "MAKE_FUNCTION", "BUILD_SLICE", "JUMP_BACKWARD_NO_INTERRUPT", "MAKE_CELL",
-	"LOAD_CLOSURE", "LOAD_DEREF", "STORE_DEREF", "DELETE_DEREF", "JUMP_BACKWARD", "LOAD_SUPER_ATTR", "CALL_FUNCTION_EX", "LOAD_FAST_AND_CLEAR",
-	"EXTENDED_ARG", "LIST_APPEND", "SET_ADD", "MAP_ADD", "", "COPY_FREE_VARS", "YIELD_VALUE", "RESUME",
-	"MATCH_CLASS", "", "", "FORMAT_VALUE", "BUILD_CONST_KEY_MAP", "BUILD_STRING", "", "",
-	"", "", "LIST_EXTEND", "SET_UPDATE", "DICT_MERGE", "DICT_UPDATE", "", "",
-	"", "", "", "CALL", "KW_NAMES", "CALL_INTRINSIC_1", "CALL_INTRINSIC_2", "LOAD_FROM_DICT_OR_GLOBALS",
-	"LOAD_FROM_DICT_OR_DEREF", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "", "", "",
-	"", "", "", "", "", "INSTRUMENTED_LOAD_SUPER_ATTR", "INSTRUMENTED_POP_JUMP_IF_NONE", "INSTRUMENTED_POP_JUMP_IF_NOT_NONE",
-	"INSTRUMENTED_RESUME", "INSTRUMENTED_CALL", "INSTRUMENTED_RETURN_VALUE", "INSTRUMENTED_YIELD_VALUE", "INSTRUMENTED_CALL_FUNCTION_EX", "INSTRUMENTED_JUMP_FORWARD", "INSTRUMENTED_JUMP_BACKWARD", "INSTRUMENTED_RETURN_CONST",
-	"INSTRUMENTED_FOR_ITER", "INSTRUMENTED_POP_JUMP_IF_FALSE", "INSTRUMENTED_POP_JUMP_IF_TRUE", "INSTRUMENTED_END_FOR", "INSTRUMENTED_END_SEND", "INSTRUMENTED_INSTRUCTION", "INSTRUMENTED_LINE", "",
+	return sourceHeader + strings.Join(d.runSafe(), "\n") + "\n"
 }

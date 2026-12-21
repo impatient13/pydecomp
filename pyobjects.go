@@ -17,6 +17,7 @@ type pyBytes string
 type pyFrozenSet []any
 
 type Code struct {
+	Version, DerefBase                          int
 	ArgCount, PosOnly, KwOnly, StackSize, Flags int
 	Code                                        []byte
 	Consts                                      []any
@@ -31,13 +32,16 @@ type Code struct {
 type pair struct{ k, v any }
 type null struct{}
 
+type pySlice []any
 type marshalReader struct {
-	b    []byte
-	pos  int
-	refs []any
+	version int
+	intern  []any
+	b       []byte
+	pos     int
+	refs    []any
 }
 
-var errEOF = errors.New("marshal: unexpected end of data")
+var errEOF = errors.New("marshal: unexpected EOF")
 
 func (r *marshalReader) take(n int) ([]byte, error) {
 	if n < 0 || r.pos+n > len(r.b) {
@@ -104,7 +108,7 @@ func (r *marshalReader) strTuple(what string) ([]string, error) {
 	}
 	l, ok := o.([]any)
 	if !ok {
-		return nil, fmt.Errorf("marshal: expected %s (tuple)", what)
+		return nil, fmt.Errorf("marshal: expected tuple for %s", what)
 	}
 	res := make([]string, len(l))
 	for i, x := range l {
@@ -114,10 +118,35 @@ func (r *marshalReader) strTuple(what string) ([]string, error) {
 }
 
 func (r *marshalReader) readCode() (*Code, error) {
-	c := &Code{}
+	v := r.version
+	c := &Code{Version: v}
 	var err error
-	fields := []*int{&c.ArgCount, &c.PosOnly, &c.KwOnly, &c.StackSize, &c.Flags}
+	fields := []*int{&c.ArgCount}
+	if v >= 308 {
+		fields = append(fields, &c.PosOnly)
+	}
+	if v >= 300 {
+		fields = append(fields, &c.KwOnly)
+	}
+	var nlocals int
+	if v < 311 {
+		fields = append(fields, &nlocals)
+	}
+	fields = append(fields, &c.StackSize, &c.Flags)
+	if v < 103 {
+		fields = nil
+	} else if v < 105 {
+		fields = []*int{&c.ArgCount, &nlocals, &c.Flags}
+	}
 	for _, f := range fields {
+		if v < 203 {
+			b, e := r.take(2)
+			if e != nil {
+				return nil, e
+			}
+			*f = int(binary.LittleEndian.Uint16(b))
+			continue
+		}
 		if *f, err = r.i32(); err != nil {
 			return nil, err
 		}
@@ -139,23 +168,56 @@ func (r *marshalReader) readCode() (*Code, error) {
 	if c.Names, err = r.strTuple("co_names"); err != nil {
 		return nil, err
 	}
-	if c.LocalsPlus, err = r.strTuple("co_localsplusnames"); err != nil {
-		return nil, err
+	if v >= 103 {
+		if c.LocalsPlus, err = r.strTuple("co_localsplusnames"); err != nil {
+			return nil, err
+		}
 	}
-	o, err = r.obj(1)
-	if err != nil {
-		return nil, err
+	names := []*string{&c.Filename, &c.Name}
+	if v < 311 {
+		c.DerefBase = len(c.LocalsPlus)
+		if v >= 201 {
+			free, e := r.strTuple("co_freevars")
+			if e != nil {
+				return nil, e
+			}
+			cells, e := r.strTuple("co_cellvars")
+			if e != nil {
+				return nil, e
+			}
+			c.LocalsPlus = append(append(c.LocalsPlus, cells...), free...)
+			c.LocalsKinds = make([]byte, len(c.LocalsPlus))
+			for i := len(c.LocalsPlus) - len(free); i < len(c.LocalsPlus); i++ {
+				c.LocalsKinds[i] = 0x80
+			}
+		}
+	} else {
+		names = append(names, &c.QualName)
+		o, err = r.obj(1)
+		if err != nil {
+			return nil, err
+		}
+		kb, _ := o.(pyBytes)
+		c.LocalsKinds = []byte(kb)
 	}
-	kb, _ := o.(pyBytes)
-	c.LocalsKinds = []byte(kb)
-	for _, p := range []*string{&c.Filename, &c.Name, &c.QualName} {
+	for _, p := range names {
 		o, err = r.obj(1)
 		if err != nil {
 			return nil, err
 		}
 		*p = asString(o)
 	}
-	if c.FirstLine, err = r.i32(); err != nil {
+	if v < 105 {
+		c.QualName = c.Name
+		return c, nil
+	}
+	if v < 203 {
+		b, e := r.take(2)
+		if e != nil {
+			return nil, e
+		}
+		c.FirstLine = int(binary.LittleEndian.Uint16(b))
+	} else if c.FirstLine, err = r.i32(); err != nil {
 		return nil, err
 	}
 	o, err = r.obj(1)
@@ -164,6 +226,10 @@ func (r *marshalReader) readCode() (*Code, error) {
 	}
 	lt, _ := o.(pyBytes)
 	c.LineTable = []byte(lt)
+	if v < 311 {
+		c.QualName = c.Name
+		return c, nil
+	}
 	o, err = r.obj(1)
 	if err != nil {
 		return nil, err
@@ -220,6 +286,9 @@ func (r *marshalReader) obj(depth int) (any, error) {
 		cnt := n
 		if cnt < 0 {
 			cnt = -cnt
+		}
+		if cnt < 0 || cnt > (len(r.b)-r.pos)/2 {
+			return nil, errEOF
 		}
 		digits := make([]uint16, cnt)
 		for i := 0; i < cnt; i++ {
@@ -291,6 +360,18 @@ func (r *marshalReader) obj(depth int) (any, error) {
 			return nil, e
 		}
 		v, err = r.strN(n)
+		if t == 't' && r.version < 304 && err == nil {
+			r.intern = append(r.intern, v)
+		}
+	case 'R':
+		i, e := r.i32()
+		if e != nil || i < 0 || i >= len(r.intern) {
+			return nil, errors.New("Invalid string reference")
+		}
+		v = r.intern[i]
+	case ':':
+		parts, e := r.seq(3)
+		v, err = pySlice(parts), e
 	case 'z', 'Z':
 		n, e := r.u8()
 		if e != nil {
@@ -334,7 +415,7 @@ func (r *marshalReader) obj(depth int) (any, error) {
 			d = append(d, pair{k, val})
 		}
 		v = d
-	case 'c':
+	case 'c', 'C':
 		v, err = r.readCode()
 	case 'r':
 		n, e := r.i32()
@@ -358,17 +439,49 @@ func (r *marshalReader) obj(depth int) (any, error) {
 }
 
 func loadPyc(data []byte) (*Code, error) {
-	if len(data) < 17 {
-		return nil, errors.New(".pyc file too short")
+	if len(data) < 4 {
+		return nil, errors.New("Invalid .pyc header")
 	}
-	r := &marshalReader{b: data[16:]}
+	magic := binary.LittleEndian.Uint16(data)
+	v := 0
+	for version, m := range magicByVersion {
+		if magic == m {
+			v = version
+			break
+		}
+	}
+
+	switch magic {
+	case 0x9903:
+		v = 101
+	case 3350:
+		v = 305
+	case 62011:
+		v = 203
+	case 3372:
+		v = 306
+	case 3393:
+		v = 307
+	}
+	suffix := binary.LittleEndian.Uint16(data[2:])
+	if v >= 100 && v <= 102 && suffix != 0x99 || v >= 103 && suffix != 0x0a0d {
+		return nil, errors.New("Invalid .pyc signature")
+	}
+	if v == 0 {
+		return nil, fmt.Errorf("Unknown .pyc magic %d", magic)
+	}
+	size := headerSize(v)
+	if len(data) <= size {
+		return nil, errEOF
+	}
+	r := &marshalReader{version: v, b: data[size:]}
 	o, err := r.obj(0)
 	if err != nil {
 		return nil, err
 	}
 	c, ok := o.(*Code)
 	if !ok {
-		return nil, errors.New("the .pyc does not contain a code object")
+		return nil, errors.New("Missing code object")
 	}
 	return c, nil
 }
@@ -500,6 +613,8 @@ func pyRepr(v any) string {
 		return "None"
 	case pyNone:
 		return "None"
+	case pySlice:
+		return "slice(" + pyRepr(t[0]) + ", " + pyRepr(t[1]) + ", " + pyRepr(t[2]) + ")"
 	case pyEllipsis:
 		return "..."
 	case bool:
